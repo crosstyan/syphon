@@ -1,0 +1,29 @@
+# Example systemd environment file for /etc/default/bt-windowd on Debian/Ubuntu (chmod 0600)
+#
+# Mode A — Brokerless WAN cookie-mTLS (default; 1 binary per worker, zero hub SPOF):
+BT_WINDOWD_TLS=true
+BT_LISTEN=0.0.0.0:65225
+
+# Mode B — Loopback behind `bt-broker agent` or WireGuard `wg0` overlay:
+# BT_WINDOWD_TLS=false
+# BT_LISTEN=127.0.0.1:65225
+
+# Public BitTorrent swarm TCP + DHT UDP port
+BT_PORT=6891
+
+# Fixed NVMe slot pool cap (disk cap = BT_SLOTS * piece_length; e.g. 320 * 16 MiB = 5.0 GiB)
+BT_SLOTS=320
+BT_CACHE_DIR=/srv/bt
+BT_STATE_DIR=/var/lib/bt-windowd
+
+# Shared secret for zero-CA Ed25519 cookie-mTLS (read from env; never leaked on argv / ps aux)
+# Generate with: openssl rand -hex 32
+BT_WINDOWD_TOKEN=replace-with-openssl-rand-hex-32
+# Optional separate cluster cookie override (defaults to BT_WINDOWD_TOKEN when omitted)
+# BT_CLUSTER_COOKIE=replace-with-openssl-rand-hex-32
+
+BT_PEER_LIMIT=160
+BT_CONNECT_TIMEOUT=3
+BT_MAX_UPLOAD_MIB=12
+BT_WORKER_THREADS=1
+BT_LOG_FORMAT=json
