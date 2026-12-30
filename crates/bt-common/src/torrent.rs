@@ -4,11 +4,29 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow, bail};
 use sha1::{Digest, Sha1};
 
-#[derive(Debug, Clone)]
+const MAX_BENCODE_DEPTH: usize = 64;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TorrentFile {
     pub rel_path: PathBuf,
     pub offset: u64,
     pub length: u64,
+    pub is_padding: bool,
+}
+
+pub type FileEntry = TorrentFile;
+
+fn validate_path_component(s: &str, context_label: &str) -> Result<()> {
+    if s.is_empty()
+        || s == "."
+        || s == ".."
+        || s.contains('/')
+        || s.contains('\\')
+        || s.contains('\0')
+    {
+        bail!("unsafe path component {s:?} in {context_label}");
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,7 +58,7 @@ impl TorrentMeta {
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
-        let (root, _) = parse_value(bytes, 0).context("invalid torrent bencode")?;
+        let (root, _) = parse_value(bytes, 0, 0).context("invalid torrent bencode")?;
         let root_dict = root
             .as_dict()
             .ok_or_else(|| anyhow!("torrent root is not a bencode dictionary"))?;
@@ -63,6 +81,7 @@ impl TorrentMeta {
                 .to_vec(),
         )
         .context("torrent info 'name' is not valid UTF-8")?;
+        validate_path_component(&name, "torrent info 'name'")?;
 
         let piece_length_i64 = info
             .get(b"piece length".as_slice())
@@ -94,7 +113,8 @@ impl TorrentMeta {
 
         let mut files = Vec::new();
         let mut total_size = 0u64;
-        let is_multi_file = if let Some(file_list) = info.get(b"files".as_slice()).and_then(BVal::as_list)
+        let is_multi_file = if let Some(file_list) =
+            info.get(b"files".as_slice()).and_then(BVal::as_list)
         {
             for (idx, item) in file_list.iter().enumerate() {
                 let fd = item
@@ -112,22 +132,33 @@ impl TorrentMeta {
                     .get(b"path".as_slice())
                     .and_then(BVal::as_list)
                     .ok_or_else(|| anyhow!("file entry {idx} missing 'path'"))?;
+                if path_parts.is_empty() {
+                    bail!("file entry {idx} has empty 'path' list");
+                }
                 let mut rel_path = PathBuf::new();
-                for part in path_parts {
+                let mut first_part_is_dot_pad = false;
+                for (part_idx, part) in path_parts.iter().enumerate() {
                     let s = std::str::from_utf8(
                         part.as_bytes()
                             .ok_or_else(|| anyhow!("file entry {idx} path component not bytes"))?,
                     )
                     .with_context(|| format!("file entry {idx} has non-UTF8 path component"))?;
-                    if s == ".." || s.contains('/') || s.contains('\\') {
-                        bail!("unsafe path component {s:?} in torrent file entry {idx}");
+                    validate_path_component(s, &format!("torrent file entry {idx}"))?;
+                    if part_idx == 0 && s == ".pad" {
+                        first_part_is_dot_pad = true;
                     }
                     rel_path.push(s);
                 }
+                let attr_is_padding = fd
+                    .get(b"attr".as_slice())
+                    .and_then(BVal::as_bytes)
+                    .is_some_and(|a| a.contains(&b'p'));
+                let is_padding = attr_is_padding || first_part_is_dot_pad;
                 files.push(TorrentFile {
                     rel_path,
                     offset: total_size,
                     length,
+                    is_padding,
                 });
                 total_size = total_size
                     .checked_add(length)
@@ -143,10 +174,15 @@ impl TorrentMeta {
                 bail!("negative torrent length {len_i64}");
             }
             let length = u64::try_from(len_i64)?;
+            let is_padding = info
+                .get(b"attr".as_slice())
+                .and_then(BVal::as_bytes)
+                .is_some_and(|a| a.contains(&b'p'));
             files.push(TorrentFile {
                 rel_path: PathBuf::from(&name),
                 offset: 0,
                 length,
+                is_padding,
             });
             total_size = length;
             false
@@ -212,7 +248,7 @@ impl TorrentMeta {
         }
     }
 
-    /// Return the 1..K file slices covered by `piece`.
+    /// Return the 1..K non-padding file slices covered by `piece`.
     pub fn piece_file_slices(&self, piece: u32) -> Vec<PieceFileSlice> {
         let Some(plen) = self.piece_actual_length(piece) else {
             return Vec::new();
@@ -229,7 +265,7 @@ impl TorrentMeta {
             if f.offset >= p_end {
                 break;
             }
-            if f.length == 0 {
+            if f.length == 0 || f.is_padding {
                 continue;
             }
             let a = p_start.max(f.offset);
@@ -255,7 +291,7 @@ pub fn load_fastresume_bitfield(path: &Path, num_pieces: usize) -> Result<Vec<bo
 }
 
 pub fn parse_fastresume_bitfield(bytes: &[u8], num_pieces: usize) -> Result<Vec<bool>> {
-    let (root, _) = parse_value(bytes, 0).context("invalid fastresume bencode")?;
+    let (root, _) = parse_value(bytes, 0, 0).context("invalid fastresume bencode")?;
     let dict = root
         .as_dict()
         .ok_or_else(|| anyhow!("fastresume root is not a dictionary"))?;
@@ -263,6 +299,11 @@ pub fn parse_fastresume_bitfield(bytes: &[u8], num_pieces: usize) -> Result<Vec<
         .get(b"pieces".as_slice())
         .and_then(BVal::as_bytes)
         .ok_or_else(|| anyhow!("fastresume missing 'pieces' field"))?;
+
+    if num_pieces == 1 && pc.len() == 1 {
+        // Disambiguate libtorrent 2.x MSB-packed (0x80) vs legacy libtorrent 1.x byte-per-piece (0x01).
+        return Ok(vec![(pc[0] & 0x80) != 0 || pc[0] == 1]);
+    }
 
     let expected_bytes = num_pieces.div_ceil(8);
     if pc.len() == expected_bytes {
@@ -335,7 +376,10 @@ impl<'a> BVal<'a> {
     }
 }
 
-fn parse_value(input: &[u8], pos: usize) -> Result<(BVal<'_>, usize)> {
+fn parse_value(input: &[u8], pos: usize, depth: usize) -> Result<(BVal<'_>, usize)> {
+    if depth > MAX_BENCODE_DEPTH {
+        bail!("bencode nesting depth exceeds maximum ({MAX_BENCODE_DEPTH}) at byte {pos}");
+    }
     let start = pos;
     let &b = input
         .get(pos)
@@ -366,7 +410,7 @@ fn parse_value(input: &[u8], pos: usize) -> Result<(BVal<'_>, usize)> {
                 .ok_or_else(|| anyhow!("unterminated bencode list at {pos}"))?
                 != b'e'
             {
-                let (v, next) = parse_value(input, p)?;
+                let (v, next) = parse_value(input, p, depth + 1)?;
                 items.push(v);
                 p = next;
             }
@@ -386,11 +430,11 @@ fn parse_value(input: &[u8], pos: usize) -> Result<(BVal<'_>, usize)> {
                 .ok_or_else(|| anyhow!("unterminated bencode dict at {pos}"))?
                 != b'e'
             {
-                let (k, next_k) = parse_value(input, p)?;
+                let (k, next_k) = parse_value(input, p, depth + 1)?;
                 let key_bytes = k
                     .as_bytes()
                     .ok_or_else(|| anyhow!("non-byte dict key at {p}"))?;
-                let (v, next_v) = parse_value(input, next_k)?;
+                let (v, next_v) = parse_value(input, next_k, depth + 1)?;
                 map.insert(key_bytes, v);
                 p = next_v;
             }
@@ -484,7 +528,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_fastresume_msb_bitfield() {
+    fn parses_fastresume_msb_bitfield_and_single_piece_legacy() {
         // 10 pieces -> 2 bytes: 0b1010_0001 (pieces 0,2,7) and 0b1100_0000 (pieces 8,9)
         let mut fr = Vec::new();
         fr.extend_from_slice(b"d6:pieces2:");
@@ -496,6 +540,106 @@ mod tests {
         assert_eq!(
             have,
             vec![true, false, true, false, false, false, false, true, true, true]
+        );
+
+        // 1-piece fastresume: packed MSB (0x80), legacy byte-per-piece (0x01), and missing (0x00)
+        assert_eq!(
+            parse_fastresume_bitfield(b"d6:pieces1:\x80e", 1).unwrap(),
+            vec![true]
+        );
+        assert_eq!(
+            parse_fastresume_bitfield(b"d6:pieces1:\x01e", 1).unwrap(),
+            vec![true]
+        );
+        assert_eq!(
+            parse_fastresume_bitfield(b"d6:pieces1:\x00e", 1).unwrap(),
+            vec![false]
+        );
+    }
+
+    #[test]
+    fn rejects_path_traversal_empty_paths_and_deep_bencode() {
+        let dummy_hash = [0u8; 20];
+
+        // Unsafe single-file info.name variants
+        for bad_name in ["", ".", "..", "../evil", "a/b", "a\\b", "/etc/passwd"] {
+            let mut t = Vec::new();
+            t.extend_from_slice(b"d4:infod6:lengthi4e4:name");
+            t.extend_from_slice(format!("{}:{bad_name}", bad_name.len()).as_bytes());
+            t.extend_from_slice(b"12:piece lengthi8e6:pieces20:");
+            t.extend_from_slice(&dummy_hash);
+            t.extend_from_slice(b"ee");
+            assert!(
+                TorrentMeta::from_bytes(&t).is_err(),
+                "expected error for bad name {bad_name:?}"
+            );
+        }
+
+        // Empty multi-file path list
+        let mut empty_path = Vec::new();
+        empty_path.extend_from_slice(
+            b"d4:infod5:filesld6:lengthi4e4:pathleee4:name4:root12:piece lengthi8e6:pieces20:",
+        );
+        empty_path.extend_from_slice(&dummy_hash);
+        empty_path.extend_from_slice(b"ee");
+        assert!(TorrentMeta::from_bytes(&empty_path).is_err());
+
+        // Deeply nested bencode list > MAX_BENCODE_DEPTH
+        let mut nested = vec![b'l'; MAX_BENCODE_DEPTH + 5];
+        nested.extend(std::iter::repeat_n(b'e', MAX_BENCODE_DEPTH + 5));
+        assert!(TorrentMeta::from_bytes(&nested).is_err());
+    }
+
+    #[test]
+    fn skips_bep47_padding_files_in_piece_slices_while_preserving_offsets() {
+        // File 0: "a.bin" (5 bytes)
+        // File 1: ".pad/3" with attr="p" (3 bytes padding to align to 8-byte piece boundary)
+        // File 2: ".pad/2" without attr (2 bytes .pad/ convention inside piece 1)
+        // File 3: "b.bin" (6 bytes, offset 10..16 -> piece_offset 2..8 in piece 1)
+        let data = b"12345\0\0\0\0\0abcdef";
+        let mut pieces = Vec::new();
+        for chunk in data.chunks(8) {
+            pieces.extend_from_slice(&Sha1::digest(chunk));
+        }
+
+        let mut torrent = Vec::new();
+        torrent.extend_from_slice(b"d4:infod5:filesl");
+        torrent.extend_from_slice(b"d6:lengthi5e4:pathl5:a.binee");
+        torrent.extend_from_slice(b"d4:attr1:p6:lengthi3e4:pathl4:.pad1:3ee");
+        torrent.extend_from_slice(b"d6:lengthi2e4:pathl4:.pad1:2ee");
+        torrent.extend_from_slice(b"d6:lengthi6e4:pathl5:b.binee");
+        torrent.extend_from_slice(b"e4:name4:root12:piece lengthi8e6:pieces");
+        torrent.extend_from_slice(format!("{}:", pieces.len()).as_bytes());
+        torrent.extend_from_slice(&pieces);
+        torrent.extend_from_slice(b"ee");
+
+        let meta = TorrentMeta::from_bytes(&torrent).unwrap();
+        assert_eq!(meta.total_size, 16);
+        assert!(!meta.files[0].is_padding);
+        assert!(meta.files[1].is_padding);
+        assert!(meta.files[2].is_padding);
+        assert!(!meta.files[3].is_padding);
+        assert_eq!(meta.files[3].offset, 10);
+
+        // Piece 0 should only yield slice for file 0 (0..5), skipping file 1 (.pad/3)
+        assert_eq!(
+            meta.piece_file_slices(0),
+            vec![PieceFileSlice {
+                file_idx: 0,
+                file_offset: 0,
+                piece_offset: 0,
+                len: 5,
+            }]
+        );
+        // Piece 1 should skip file 2 (.pad/2 at piece_offset 0..2) and yield file 3 at piece_offset 2..8
+        assert_eq!(
+            meta.piece_file_slices(1),
+            vec![PieceFileSlice {
+                file_idx: 3,
+                file_offset: 0,
+                piece_offset: 2,
+                len: 6,
+            }]
         );
     }
 

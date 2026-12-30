@@ -299,7 +299,7 @@ impl ManagedTorrent {
         self.live()
     }
 
-    fn stop_with_error(&self, error: anyhow::Error) {
+    pub fn stop_with_error(&self, error: anyhow::Error) {
         let mut g = self.locked.write();
 
         match g.state.take() {
@@ -647,12 +647,25 @@ impl ManagedTorrent {
         Ok(())
     }
 
+    /// Return the fatal engine error message if the torrent is in `ManagedTorrentState::Error`.
+    pub fn error(&self) -> Option<String> {
+        let g = self.locked.read();
+        match &g.state {
+            ManagedTorrentState::Error(e) => Some(format!("{e:#}")),
+            ManagedTorrentState::None => {
+                Some("bug: torrent in broken \"None\" state".to_string())
+            }
+            _ => None,
+        }
+    }
+
     /// Replace the active selected piece set with `pieces` (per-piece leasing).
     pub fn update_selected_pieces(&self, pieces: &HashSet<u32>) -> anyhow::Result<()> {
         let mut g = self.locked.write();
         match &mut g.state {
             ManagedTorrentState::Initializing(_) => bail!("can't update initializing torrent"),
-            ManagedTorrentState::Error(_) | ManagedTorrentState::None => {}
+            ManagedTorrentState::Error(e) => bail!("torrent engine is in error state: {e:#}"),
+            ManagedTorrentState::None => bail!("torrent state is None"),
             ManagedTorrentState::Paused(p) => {
                 p.update_selected_pieces(pieces)?;
             }

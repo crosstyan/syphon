@@ -300,15 +300,15 @@ impl TestHarness {
                 .with_context(|| format!("error adding torrent {id}"))?;
         }
 
+        #[cfg(feature = "tracing-subscriber-utils")]
         let api = Api::new(session.clone(), None, None);
+        #[cfg(not(feature = "tracing-subscriber-utils"))]
+        let api = Api::new(session.clone(), None);
         let http = HttpApi::new(
             api,
             Some(HttpApiOptions {
-                read_only: false,
-                basic_auth: None,
                 allow_create: true,
-                max_upload_body_size: None,
-                prometheus_handle: None,
+                ..Default::default()
             }),
         );
         let sock = TcpListener::bind_tcp(

@@ -461,3 +461,32 @@ async fn test_fake_peer_downloads_a_block_from_a_seeder() -> anyhow::Result<()> 
     })
     .await
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_fake_peer_cancel_skips_queued_upload() -> anyhow::Result<()> {
+    run(async {
+        // Rate-limit uploads to 1 block/sec so queued requests wait behind the first burst.
+        let seed = start_seeder(SeederOpts {
+            upload_bps: Some(BLOCK),
+        })
+        .await?;
+        let mut peer =
+            FakePeer::connect(seed.addr(), seed.info_hash, &peer_id(b"-FK0002-")).await?;
+        peer.interested().await?;
+
+        // Pipeline 4 requests and immediately cancel piece 2 before the rate limiter drains it.
+        let mut batch = Vec::new();
+        batch.extend_from_slice(&FakePeer::request_frame(0, 0, BLOCK));
+        batch.extend_from_slice(&FakePeer::request_frame(1, 0, BLOCK));
+        batch.extend_from_slice(&FakePeer::request_frame(2, 0, BLOCK));
+        batch.extend_from_slice(&FakePeer::request_frame(3, 0, BLOCK));
+        peer.send_raw(&batch).await?;
+        peer.cancel(2, 0, BLOCK).await?;
+
+        let pieces = peer.expect_pieces(3, Duration::from_secs(10)).await?;
+        let got: Vec<u32> = pieces.iter().map(|p| p.0).collect();
+        assert_eq!(got, vec![0, 1, 3]);
+        Ok(())
+    })
+    .await
+}

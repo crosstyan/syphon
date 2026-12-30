@@ -178,6 +178,13 @@ pub enum AddIncomingPeerResult {
     ConcurrencyLimitReached,
 }
 
+type PendingUploads = Arc<Mutex<HashSet<ChunkInfo>>>;
+type QueuedUpload = (
+    tokio::sync::mpsc::UnboundedSender<WriterRequest>,
+    PendingUploads,
+    ChunkInfo,
+);
+
 pub struct TorrentStateLive {
     peers: PeerStates,
     pub(crate) shared: Arc<ManagedTorrentShared>,
@@ -209,10 +216,7 @@ pub struct TorrentStateLive {
     pub(crate) streams: Arc<TorrentStreams>,
     have_broadcast_tx: tokio::sync::broadcast::Sender<ValidPieceIndex>,
 
-    ratelimit_upload_tx: tokio::sync::mpsc::UnboundedSender<(
-        tokio::sync::mpsc::UnboundedSender<WriterRequest>,
-        ChunkInfo,
-    )>,
+    ratelimit_upload_tx: tokio::sync::mpsc::UnboundedSender<QueuedUpload>,
     ratelimits: Limits,
 }
 
@@ -259,10 +263,8 @@ impl TorrentStateLive {
 
         let (have_broadcast_tx, _) = tokio::sync::broadcast::channel(128);
 
-        let (ratelimit_upload_tx, ratelimit_upload_rx) = tokio::sync::mpsc::unbounded_channel::<(
-            tokio::sync::mpsc::UnboundedSender<WriterRequest>,
-            ChunkInfo,
-        )>();
+        let (ratelimit_upload_tx, ratelimit_upload_rx) =
+            tokio::sync::mpsc::unbounded_channel::<QueuedUpload>();
         let ratelimits = Limits::new(paused.shared.options.ratelimits);
 
         let state = Arc::new(TorrentStateLive {
@@ -442,12 +444,13 @@ impl TorrentStateLive {
 
     async fn task_upload_scheduler(
         self: Arc<Self>,
-        mut rx: tokio::sync::mpsc::UnboundedReceiver<(
-            tokio::sync::mpsc::UnboundedSender<WriterRequest>,
-            ChunkInfo,
-        )>,
+        mut rx: tokio::sync::mpsc::UnboundedReceiver<QueuedUpload>,
     ) -> crate::Result<()> {
-        while let Some((tx, ci)) = rx.recv().await {
+        while let Some((tx, pending_uploads, ci)) = rx.recv().await {
+            if !pending_uploads.lock().contains(&ci) {
+                trace!(?ci, "skipping cancelled upload before ratelimit");
+                continue;
+            }
             tokio::select! {
                 _ = tx.closed() => {
                     continue;
@@ -456,6 +459,10 @@ impl TorrentStateLive {
                     res?;
                 }
             };
+            if !pending_uploads.lock().contains(&ci) {
+                trace!(?ci, "skipping upload cancelled during torrent ratelimit");
+                continue;
+            }
             if let Some(session) = self.shared.session.upgrade() {
                 tokio::select! {
                     _ = tx.closed() => {
@@ -465,6 +472,10 @@ impl TorrentStateLive {
                         res?;
                     }
                 }
+            }
+            if !pending_uploads.lock().contains(&ci) {
+                trace!(?ci, "skipping upload cancelled during session ratelimit");
+                continue;
             }
             let _ = tx.send(WriterRequest::ReadChunkRequest(ci));
         }
@@ -484,6 +495,7 @@ impl TorrentStateLive {
             incoming: true,
             on_bitfield_notify: Default::default(),
             flow_control: Mutex::new(PeerFlowControl::new(self.max_request_window())),
+            pending_uploads: Default::default(),
             state: self.clone(),
             tx,
             counters,
@@ -548,6 +560,7 @@ impl TorrentStateLive {
             incoming: false,
             on_bitfield_notify: Default::default(),
             flow_control: Mutex::new(PeerFlowControl::new(state.max_request_window())),
+            pending_uploads: Default::default(),
             state: state.clone(),
             tx,
             counters,
@@ -828,11 +841,17 @@ impl TorrentStateLive {
     }
 
     pub(crate) fn update_selected_pieces(&self, pieces: &HashSet<u32>) -> anyhow::Result<()> {
-        let hns = self
+        let (hns, cancelled) = self
             .lock_write("update_selected_pieces")
             .get_pieces_mut()?
-            .update_selected_pieces(pieces);
+            .update_selected_pieces_with_cancels(pieces);
         // Release state lock before touching peers DashMap (see STATE.md lock ordering).
+        for (peer, piece) in cancelled {
+            self.peers
+                .with_live_mut(peer, "cancel_deselected", |live| {
+                    live.cancel_inflight_requests_for_piece(piece);
+                });
+        }
         if !hns.finished() {
             self.reconnect_all_not_needed_peers();
             self.new_pieces_notify.notify_waiters();
@@ -841,10 +860,16 @@ impl TorrentStateLive {
     }
 
     pub(crate) fn evict_pieces(&self, pieces: &[u32]) -> anyhow::Result<usize> {
-        let (evicted, freed_bytes) = self
+        let (evicted, freed_bytes, cancelled) = self
             .lock_write("evict_pieces")
             .get_pieces_mut()?
-            .evict_pieces(pieces, &self.metadata.file_infos);
+            .evict_pieces_with_cancels(pieces, &self.metadata.file_infos);
+        for (peer, piece) in cancelled {
+            self.peers
+                .with_live_mut(peer, "cancel_evicted", |live| {
+                    live.cancel_inflight_requests_for_piece(piece);
+                });
+        }
         if freed_bytes > 0 {
             let _ = self
                 .stats
@@ -1067,6 +1092,10 @@ struct PeerHandler {
     // RefCell would do, but tokio is unhappy when we use it.
     flow_control: Mutex<PeerFlowControl>,
 
+    // Tracks pending incoming upload requests from this peer so Message::Cancel
+    // can drop queued chunks before consuming upload bandwidth or reading disk.
+    pending_uploads: Arc<Mutex<HashSet<ChunkInfo>>>,
+
     // This is used to unpause chunk requester once the bitfield
     // is received.
     on_bitfield_notify: Notify,
@@ -1124,8 +1153,8 @@ impl PeerConnectionHandler for &'_ PeerHandler {
             Message::NotInterested => {
                 trace!("received \"not interested\", but we don't process it yet")
             }
-            Message::Cancel(_) => {
-                trace!("received \"cancel\", but we don't process it yet")
+            Message::Cancel(cancel) => {
+                self.on_cancel_request(cancel);
             }
             Message::Extended(ExtendedMessage::UtMetadata(UtMetadata::Request(
                 metadata_piece_id,
@@ -1197,6 +1226,25 @@ impl PeerConnectionHandler for &'_ PeerHandler {
 
     fn read_chunk(&self, chunk: &ChunkInfo, buf: &mut [u8]) -> anyhow::Result<()> {
         self.state.file_ops().read_chunk(self.addr, chunk, buf)
+    }
+
+    fn take_pending_upload(&self, chunk: &ChunkInfo) -> bool {
+        if !self.pending_uploads.lock().remove(chunk) {
+            trace!(?chunk, "skipping cancelled upload at transmit time");
+            return false;
+        }
+        let still_have = self
+            .state
+            .lock_read("take_pending_upload_ready")
+            .get_chunks()
+            .is_ok_and(|c| c.is_chunk_ready_to_upload(chunk));
+        if !still_have {
+            debug!(
+                ?chunk,
+                "skipping queued upload for piece evicted before transmit"
+            );
+        }
+        still_have
     }
 
     fn on_extended_handshake(&self, hs: &ExtendedHandshake<ByteBuf>) -> anyhow::Result<()> {
@@ -1374,7 +1422,9 @@ impl PeerHandler {
 
         self.counters.errors.fetch_add(1, Ordering::Relaxed);
 
-        if self.state.is_finished_and_no_active_streams() {
+        if !self.state.shared.options.skip_initial_check
+            && self.state.is_finished_and_no_active_streams()
+        {
             debug!("torrent finished, not re-queueing");
             if self.incoming {
                 drop(pe);
@@ -1568,10 +1618,43 @@ impl PeerHandler {
             return Ok(());
         }
 
-        self.state
-            .ratelimit_upload_tx
-            .send((self.tx.clone(), chunk_info))?;
+        const MAX_PEER_PENDING_UPLOADS: usize = 512;
+        {
+            let mut pending = self.pending_uploads.lock();
+            if pending.len() >= MAX_PEER_PENDING_UPLOADS {
+                debug!(
+                    ?chunk_info,
+                    "ignoring upload request: peer pending upload queue full"
+                );
+                return Ok(());
+            }
+            if !pending.insert(chunk_info) {
+                trace!(?chunk_info, "ignoring duplicate upload request from peer");
+                return Ok(());
+            }
+        }
+
+        self.state.ratelimit_upload_tx.send((
+            self.tx.clone(),
+            self.pending_uploads.clone(),
+            chunk_info,
+        ))?;
         Ok(())
+    }
+
+    fn on_cancel_request(&self, request: Request) {
+        let Some(piece_index) = self.state.lengths.validate_piece_index(request.index) else {
+            return;
+        };
+        let Some(chunk_info) = self.state.lengths.chunk_info_from_received_data(
+            piece_index,
+            request.begin,
+            request.length,
+        ) else {
+            return;
+        };
+        let removed = self.pending_uploads.lock().remove(&chunk_info);
+        trace!(?chunk_info, removed, "processed peer cancel request");
     }
 
     fn on_have(&self, have: u32) {
@@ -1688,17 +1771,22 @@ impl PeerHandler {
         };
 
         loop {
+            let idle_piece_notify = self.state.new_pieces_notify.notified();
+            tokio::pin!(idle_piece_notify);
+            idle_piece_notify.as_mut().enable();
+
             // If we have full torrent, we don't need to request more pieces.
             // However we might still need to seed them to the peer.
             if self.state.is_finished_and_no_active_streams() {
                 update_interest(self, false)?;
-                if self
-                    .state
-                    .peers
-                    .is_peer_not_interested_and_has_full_torrent(
-                        self.addr,
-                        self.state.lengths.total_pieces() as usize,
-                    )
+                if !self.state.shared.options.skip_initial_check
+                    && self
+                        .state
+                        .peers
+                        .is_peer_not_interested_and_has_full_torrent(
+                            self.addr,
+                            self.state.lengths.total_pieces() as usize,
+                        )
                 {
                     debug!("nothing left to do, neither of us is interested, disconnecting peer");
                     self.tx
@@ -1709,9 +1797,7 @@ impl PeerHandler {
                     tokio::time::sleep(Duration::from_millis(100)).await;
                     return Ok(());
                 } else {
-                    // TODO: wait for a notification of interest, e.g. update of selected files or new streams or change
-                    // in peer interest.
-                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    let _ = tokio::time::timeout(Duration::from_secs(5), idle_piece_notify).await;
                     continue;
                 }
             }

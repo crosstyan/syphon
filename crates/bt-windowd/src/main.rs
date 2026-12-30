@@ -137,7 +137,7 @@ fn main() -> Result<()> {
     let worker_threads = args.worker_threads.max(1);
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(worker_threads)
-        .max_blocking_threads(8)
+        .max_blocking_threads(32)
         .enable_all()
         .build()
         .context("failed to build tokio runtime")?;
@@ -259,6 +259,32 @@ async fn async_main(args: Args, worker_threads: usize) -> Result<()> {
                 "configured --torrent file does not exist yet; waiting for POST /torrent"
             );
         }
+    } else {
+        let saved_torrent = args.state_dir.join("active.torrent");
+        if saved_torrent.exists() {
+            match std::fs::read(&saved_torrent) {
+                Ok(bytes) => match app_state.load_torrent_bytes(bytes).await {
+                    Ok(h) => info!(
+                        path = %saved_torrent.display(),
+                        infohash = ?h.infohash,
+                        "auto-loaded saved active.torrent on startup"
+                    ),
+                    Err(e) => {
+                        warn!(
+                            path = %saved_torrent.display(),
+                            error = %e,
+                            "saved active.torrent failed to load; removing stale copy and waiting for POST /torrent"
+                        );
+                        let _ = std::fs::remove_file(&saved_torrent);
+                    }
+                },
+                Err(e) => warn!(
+                    path = %saved_torrent.display(),
+                    error = %e,
+                    "could not read saved active.torrent"
+                ),
+            }
+        }
     }
 
     let router = build_router(app_state.clone());
@@ -275,16 +301,17 @@ async fn async_main(args: Args, worker_threads: usize) -> Result<()> {
     );
 
     let shutdown_cancel = cancel.clone();
-    axum::serve(listener, router)
+    let serve_res = axum::serve(listener, router)
         .with_graceful_shutdown(async move {
             wait_for_shutdown_signal().await;
             info!("shutdown signal received");
             shutdown_cancel.cancel();
         })
         .await
-        .context("HTTP server error")?;
+        .context("HTTP server error");
 
-    Ok(())
+    app_state.flush_accounting().await;
+    serve_res
 }
 
 async fn wait_for_shutdown_signal() {

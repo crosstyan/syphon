@@ -715,6 +715,10 @@ impl Session {
                 .unwrap_or_else(|| crate::client_name_and_version().to_owned());
 
             let reqwest_client = {
+                #[cfg(test)]
+                let _ =
+                    rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+
                 let builder = if let Some(proxy_url) = proxy_url {
                     let proxy = reqwest::Proxy::all(proxy_url)
                         .context("error creating socks5 proxy for HTTP")?;

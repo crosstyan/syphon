@@ -13,6 +13,7 @@ use tempfile::TempDir;
 use tracing::{info, trace};
 
 pub fn setup_test_logging() {
+    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
     if std::env::var("RUST_LOG").is_err() {
         unsafe { std::env::set_var("RUST_LOG", "info") };
     }

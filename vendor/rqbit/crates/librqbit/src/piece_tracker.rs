@@ -299,26 +299,59 @@ impl PieceTracker {
     }
 
     /// Replace selected pieces by exact piece index.
+    #[cfg(test)]
     pub fn update_selected_pieces(
         &mut self,
         selected_pieces: &HashSet<u32>,
     ) -> crate::chunk_tracker::HaveNeededSelected {
-        // Drop any inflight pieces that are no longer selected.
-        self.inflight
-            .retain(|piece, _| selected_pieces.contains(&piece.get()));
+        self.update_selected_pieces_with_cancels(selected_pieces).0
+    }
+
+    /// Replace selected pieces and return `(hns, cancelled_inflight_peer_pieces)`.
+    pub fn update_selected_pieces_with_cancels(
+        &mut self,
+        selected_pieces: &HashSet<u32>,
+    ) -> (
+        crate::chunk_tracker::HaveNeededSelected,
+        Vec<(PeerHandle, ValidPieceIndex)>,
+    ) {
+        let mut cancelled = Vec::new();
+        self.inflight.retain(|piece, info| {
+            let keep = selected_pieces.contains(&piece.get());
+            if !keep {
+                cancelled.push((info.peer, *piece));
+            }
+            keep
+        });
         let inflight = &self.inflight;
-        self.chunks
-            .update_selected_pieces(selected_pieces, |p| inflight.contains_key(&p))
+        let hns = self
+            .chunks
+            .update_selected_pieces(selected_pieces, |p| inflight.contains_key(&p));
+        (hns, cancelled)
     }
 
     /// Evict pieces from `inflight`, `have`, `selected`, `queue`, and `chunk_status`.
     /// Returns `(evicted_count, freed_have_bytes)`.
+    #[cfg(test)]
     pub fn evict_pieces(&mut self, pieces: &[u32], file_infos: &FileInfos) -> (usize, u64) {
+        let (evicted, freed, _) = self.evict_pieces_with_cancels(pieces, file_infos);
+        (evicted, freed)
+    }
+
+    /// Evict pieces and return `(evicted_count, freed_have_bytes, cancelled_inflight_peer_pieces)`.
+    pub fn evict_pieces_with_cancels(
+        &mut self,
+        pieces: &[u32],
+        file_infos: &FileInfos,
+    ) -> (usize, u64, Vec<(PeerHandle, ValidPieceIndex)>) {
         let mut evicted = 0usize;
         let mut freed_bytes = 0u64;
+        let mut cancelled = Vec::new();
         for &pid in pieces {
             if let Some(valid) = self.chunks.get_lengths().validate_piece_index(pid) {
-                self.inflight.remove(&valid);
+                if let Some(info) = self.inflight.remove(&valid) {
+                    cancelled.push((info.peer, valid));
+                }
                 let freed = self.chunks.evict_piece(valid);
                 if freed > 0 {
                     evicted += 1;
@@ -327,7 +360,7 @@ impl PieceTracker {
             }
         }
         self.chunks.finish_evict(file_infos);
-        (evicted, freed_bytes)
+        (evicted, freed_bytes, cancelled)
     }
 
     /// Update per-file have bytes when a piece completes. Returns remaining bytes for the file.

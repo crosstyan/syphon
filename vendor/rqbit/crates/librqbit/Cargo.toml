@@ -108,3 +108,9 @@ tracing-subscriber = { workspace = true, features = ["fmt", "std"] }
 tokio-test.workspace = true
 tempfile.workspace = true
 pollster.workspace = true
+rustls.workspace = true
+rustls-rustcrypto.workspace = true
+
+[[example]]
+name = "simulate_traffic"
+required-features = ["http-api", "tracing-subscriber-utils"]

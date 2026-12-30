@@ -1,34 +1,38 @@
 use std::collections::HashMap;
 use std::ffi::CString;
+use std::io::Write;
 use std::net::SocketAddr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
+use axum::Json;
 use axum::Router;
 use axum::body::{Body, Bytes};
-use axum::extract::{Path as AxumPath, State};
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::Json;
 use bt_common::api::{
-    AckRequest, AckResponse, HealthResponse, LeaseRequest, LeaseResponse, PurgeResponse,
-    StatusResponse,
+    AckRequest, AckResponse, HealthResponse, LeaseRequest, LeaseResponse, PurgeRequest,
+    PurgeResponse, StatusResponse,
 };
 use bt_common::torrent::TorrentMeta;
+use librqbit::api::TorrentIdOrHash;
 use librqbit::storage::StorageFactoryExt;
 use librqbit::{AddTorrent, AddTorrentOptions, ManagedTorrent, Session};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex, RwLock, mpsc};
+use tokio::sync::{Mutex, Notify, RwLock};
 use tracing::{debug, info, warn};
 
 use crate::slot_store::{SlotReadGuard, SlotStorageFactory, SlotStore};
 
 const STREAM_CHUNK_BYTES: usize = 256 * 1024;
-const ACCOUNTING_FLUSH_INTERVAL: Duration = Duration::from_secs(15);
+const MAX_TORRENT_UPLOAD_BYTES: usize = 32 * 1024 * 1024;
+pub const ACCOUNTING_FLUSH_INTERVAL: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 struct AccountingEntry {
@@ -42,7 +46,8 @@ struct AccountingEntry {
 pub struct AccountingBook {
     path: PathBuf,
     entries: HashMap<String, AccountingEntry>,
-    last_saved: Instant,
+    generation: u64,
+    flushed_generation: u64,
 }
 
 impl AccountingBook {
@@ -50,12 +55,15 @@ impl AccountingBook {
         let path = state_dir.join("accounting.json");
         let entries = std::fs::read(&path)
             .ok()
-            .and_then(|bytes| serde_json::from_slice::<HashMap<String, AccountingEntry>>(&bytes).ok())
+            .and_then(|bytes| {
+                serde_json::from_slice::<HashMap<String, AccountingEntry>>(&bytes).ok()
+            })
             .unwrap_or_default();
         Self {
             path,
             entries,
-            last_saved: Instant::now() - ACCOUNTING_FLUSH_INTERVAL,
+            generation: 0,
+            flushed_generation: 0,
         }
     }
 
@@ -67,30 +75,94 @@ impl AccountingBook {
             .saturating_add(e.last_session_uploaded);
         e.last_session_fetched = 0;
         e.last_session_uploaded = 0;
-        self.save_now();
+        self.generation = self.generation.wrapping_add(1);
     }
 
-    fn record(&mut self, infohash: &str, session_fetched: u64, session_uploaded: u64) -> (u64, u64) {
+    fn record(
+        &mut self,
+        infohash: &str,
+        session_fetched: u64,
+        session_uploaded: u64,
+    ) -> (u64, u64) {
         let e = self.entries.entry(infohash.to_string()).or_default();
-        e.last_session_fetched = session_fetched;
-        e.last_session_uploaded = session_uploaded;
+        if e.last_session_fetched != session_fetched || e.last_session_uploaded != session_uploaded
+        {
+            e.last_session_fetched = session_fetched;
+            e.last_session_uploaded = session_uploaded;
+            self.generation = self.generation.wrapping_add(1);
+        }
         let lifetime_fetched = e.prior_fetched_bytes.saturating_add(session_fetched);
         let lifetime_uploaded = e.prior_uploaded_bytes.saturating_add(session_uploaded);
-        if self.last_saved.elapsed() >= ACCOUNTING_FLUSH_INTERVAL {
-            self.save_now();
-        }
         (lifetime_fetched, lifetime_uploaded)
     }
 
-    fn save_now(&mut self) {
-        let tmp = self.path.with_extension("json.tmp");
-        if let Ok(json) = serde_json::to_vec_pretty(&self.entries)
-            && std::fs::write(&tmp, json).is_ok()
-        {
-            let _ = std::fs::rename(&tmp, &self.path);
-            self.last_saved = Instant::now();
+    fn snapshot_if_dirty(&self) -> Option<(PathBuf, HashMap<String, AccountingEntry>, u64)> {
+        if self.generation == self.flushed_generation {
+            return None;
+        }
+        Some((self.path.clone(), self.entries.clone(), self.generation))
+    }
+
+    fn mark_flushed(&mut self, generation: u64) {
+        if self.flushed_generation != generation {
+            self.flushed_generation = generation;
         }
     }
+}
+
+fn atomic_write_file_sync(path: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create parent dir {}", parent.display()))?;
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("state");
+    let tmp = path.with_file_name(format!(".{file_name}.tmp"));
+    let mut f = std::fs::File::create(&tmp)
+        .with_context(|| format!("failed to create temp file {}", tmp.display()))?;
+    f.write_all(bytes)
+        .with_context(|| format!("failed to write temp file {}", tmp.display()))?;
+    f.sync_all()
+        .with_context(|| format!("failed to fsync temp file {}", tmp.display()))?;
+    drop(f);
+    std::fs::rename(&tmp, path)
+        .with_context(|| format!("failed to rename {} -> {}", tmp.display(), path.display()))?;
+    Ok(())
+}
+
+fn cleanup_stale_slot_files_sync(cache_dir: &Path, keep_file: Option<&Path>) {
+    let Ok(entries) = std::fs::read_dir(cache_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if Some(path.as_path()) == keep_file {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with("cache-") && name.ends_with(".slots") {
+            if let Err(e) = std::fs::remove_file(&path) {
+                warn!(path = %path.display(), error = %e, "failed to remove stale slot cache");
+            } else {
+                info!(path = %path.display(), "removed stale slot cache file");
+            }
+        }
+    }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = a.len() ^ b.len();
+    let max_len = a.len().max(b.len());
+    for i in 0..max_len {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        diff |= usize::from(x ^ y);
+    }
+    std::hint::black_box(diff) == 0
 }
 
 pub struct LoadedTorrent {
@@ -112,7 +184,9 @@ pub struct AppState {
     pub started_at: Instant,
     pub torrent: RwLock<Option<LoadedTorrent>>,
     pub ctrl_mu: Mutex<()>,
-    pub accounting: Mutex<AccountingBook>,
+    pub accounting: parking_lot::Mutex<AccountingBook>,
+    deferred_notify: Arc<Notify>,
+    bg_started: AtomicBool,
 }
 
 impl AppState {
@@ -142,8 +216,130 @@ impl AppState {
             started_at: Instant::now(),
             torrent: RwLock::new(None),
             ctrl_mu: Mutex::new(()),
-            accounting: Mutex::new(accounting),
+            accounting: parking_lot::Mutex::new(accounting),
+            deferred_notify: Arc::new(Notify::new()),
+            bg_started: AtomicBool::new(false),
         }
+    }
+
+    pub fn ensure_background_tasks(self: &Arc<Self>) {
+        if self.bg_started.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let weak = Arc::downgrade(self);
+        let notify = self.deferred_notify.clone();
+        tokio::spawn(async move {
+            let mut flush_tick = tokio::time::interval(ACCOUNTING_FLUSH_INTERVAL);
+            flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = notify.notified() => {
+                        let Some(state) = weak.upgrade() else { break; };
+                        state.flush_deferred_evicts().await;
+                    }
+                    _ = flush_tick.tick() => {
+                        let Some(state) = weak.upgrade() else { break; };
+                        state.flush_accounting().await;
+                    }
+                }
+            }
+        });
+    }
+
+    pub async fn flush_accounting(&self) {
+        let snap = self.accounting.lock().snapshot_if_dirty();
+        let Some((path, entries, generation)) = snap else {
+            return;
+        };
+        let write_res = tokio::task::spawn_blocking(move || -> Result<()> {
+            let json = serde_json::to_vec_pretty(&entries)?;
+            atomic_write_file_sync(&path, &json)
+        })
+        .await;
+        match write_res {
+            Ok(Ok(())) => {
+                self.accounting.lock().mark_flushed(generation);
+            }
+            Ok(Err(e)) => warn!(error = %e, "failed to flush accounting.json"),
+            Err(e) => warn!(error = %e, "accounting flush task panicked"),
+        }
+    }
+
+    pub async fn flush_deferred_evicts(&self) {
+        let _ctrl = self.ctrl_mu.lock().await;
+        let guard = self.torrent.read().await;
+        let Some(loaded) = guard.as_ref() else {
+            return;
+        };
+        let Some((evicted, reclaim_slots)) = loaded.store.begin_deferred_flush() else {
+            return;
+        };
+        if !evicted.is_empty()
+            && let Err(e) = loaded.handle.evict_pieces(&evicted)
+        {
+            warn!(error = %e, "failed to evict deferred pieces in librqbit");
+        }
+        let store = loaded.store.clone();
+        let Ok((selected, _counts)) =
+            tokio::task::spawn_blocking(move || store.finish_reclaim(reclaim_slots)).await
+        else {
+            warn!("deferred slot scrub task join failed");
+            return;
+        };
+        if loaded.handle.error().is_none()
+            && let Err(e) = loaded.handle.update_selected_pieces(&selected)
+        {
+            warn!(error = %e, "failed to update selected pieces after deferred reclaim");
+        }
+    }
+
+    async fn unload_current_locked(&self, remove_active_torrent: bool) {
+        let prev = self.torrent.write().await.take();
+        if let Some(loaded) = prev {
+            let stats = loaded.handle.stats();
+            let (fetched, uploaded) = if let Some(live) = stats.live {
+                (live.snapshot.fetched_bytes, live.snapshot.uploaded_bytes)
+            } else {
+                (0, stats.uploaded_bytes)
+            };
+            self.accounting
+                .lock()
+                .record(&loaded.meta.infohash_hex, fetched, uploaded);
+
+            let tid = loaded.handle.id();
+            if let Err(e) = self.session.delete(TorrentIdOrHash::Id(tid), false).await {
+                debug!(id = tid, error = %e, "session.delete during unload returned error");
+            }
+            let cache_path = loaded.store.cache_path().to_path_buf();
+            drop(loaded);
+
+            let cache_dir = self.cache_dir.clone();
+            let state_dir = self.state_dir.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = std::fs::remove_file(&cache_path);
+                cleanup_stale_slot_files_sync(&cache_dir, None);
+                if remove_active_torrent {
+                    let _ = std::fs::remove_file(state_dir.join("active.torrent"));
+                }
+            })
+            .await;
+        } else if remove_active_torrent {
+            let cache_dir = self.cache_dir.clone();
+            let state_dir = self.state_dir.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                cleanup_stale_slot_files_sync(&cache_dir, None);
+                let _ = std::fs::remove_file(state_dir.join("active.torrent"));
+            })
+            .await;
+        }
+        self.flush_accounting().await;
+    }
+
+    pub async fn unload_torrent(&self) -> HealthResponse {
+        let _guard = self.ctrl_mu.lock().await;
+        self.unload_current_locked(true).await;
+        info!("unloaded active torrent and removed slot cache");
+        empty_health_response()
     }
 
     pub async fn load_torrent_bytes(&self, bytes: Vec<u8>) -> Result<HealthResponse> {
@@ -151,27 +347,89 @@ impl AppState {
         let meta = TorrentMeta::from_bytes(&bytes).context("invalid .torrent payload")?;
 
         if meta.is_private && !self.allow_private {
-            anyhow::bail!(
+            bail!(
                 "refusing private=1 torrent {} on distributed worker without --allow-private (multi-IP / split-passkey anti-cheat guard)",
                 meta.infohash_hex
             );
         }
 
-        if let Some(existing) = self.torrent.read().await.as_ref() {
-            if existing.meta.infohash_hex == meta.infohash_hex {
-                return Ok(health_from_meta(&existing.meta));
+        let replace_errored = {
+            let guard = self.torrent.read().await;
+            if let Some(existing) = guard.as_ref() {
+                if let Some(err) = existing.handle.error() {
+                    warn!(
+                        old_infohash = %existing.meta.infohash_hex,
+                        new_infohash = %meta.infohash_hex,
+                        engine_error = %err,
+                        "replacing errored torrent engine"
+                    );
+                    true
+                } else if existing.meta.infohash_hex == meta.infohash_hex {
+                    return Ok(health_from_meta(&existing.meta, None));
+                } else {
+                    bail!(
+                        "another torrent {} is already loaded (got {}); DELETE /torrent first",
+                        existing.meta.infohash_hex,
+                        meta.infohash_hex
+                    );
+                }
+            } else {
+                false
             }
-            anyhow::bail!(
-                "another torrent {} is already loaded (got {})",
-                existing.meta.infohash_hex,
-                meta.infohash_hex
-            );
+        };
+
+        if replace_errored {
+            self.unload_current_locked(false).await;
         }
 
-        let cache_path = self
-            .cache_dir
-            .join(format!("cache-{}.slots", &meta.infohash_hex[..12]));
-        let store = SlotStore::new_with_opts(cache_path, self.slots_total, &meta, self.retain_acked)?;
+        let cache_dir = self.cache_dir.clone();
+        let state_dir = self.state_dir.clone();
+        let slots_total = self.slots_total;
+        let retain_acked = self.retain_acked;
+        let notify = self.deferred_notify.clone();
+        let meta_for_store = meta.clone();
+        let bytes_for_save = bytes.clone();
+
+        let store = tokio::task::spawn_blocking(move || -> Result<SlotStore> {
+            let cache_path =
+                cache_dir.join(format!("cache-{}.slots", &meta_for_store.infohash_hex[..12]));
+            // Sweep any stale `cache-*.slots` files from earlier torrents before checking free disk.
+            cleanup_stale_slot_files_sync(&cache_dir, Some(&cache_path));
+            let _ = std::fs::remove_file(&cache_path);
+
+            let effective_slots = slots_total.min(meta_for_store.num_pieces().max(1) as usize);
+            let required_bytes = (effective_slots as u64)
+                .checked_mul(meta_for_store.piece_length)
+                .ok_or_else(|| anyhow!("slot cache size overflow"))?;
+            let free_bytes = statvfs_free_bytes(&cache_dir);
+            if free_bytes > 0 && free_bytes < required_bytes {
+                bail!(
+                    "insufficient disk space in {}: need {} bytes for {} slots (piece_length={}), only {} bytes free",
+                    cache_dir.display(),
+                    required_bytes,
+                    effective_slots,
+                    meta_for_store.piece_length,
+                    free_bytes
+                );
+            }
+
+            let store = SlotStore::new_with_notify(
+                cache_path,
+                slots_total,
+                &meta_for_store,
+                retain_acked,
+                notify,
+            )?;
+
+            let saved_path = state_dir.join("active.torrent");
+            if let Err(e) = atomic_write_file_sync(&saved_path, &bytes_for_save) {
+                warn!(path = %saved_path.display(), error = %e, "could not persist active.torrent");
+            }
+            Ok(store)
+        })
+        .await
+        .context("slot store init task failed")??;
+
         let factory = SlotStorageFactory::new(store.clone()).boxed();
 
         let opts = AddTorrentOptions {
@@ -191,7 +449,7 @@ impl AppState {
 
         let resp = self
             .session
-            .add_torrent(AddTorrent::from_bytes(bytes.clone()), Some(opts))
+            .add_torrent(AddTorrent::from_bytes(bytes), Some(opts))
             .await
             .context("librqbit failed to add torrent")?;
         let handle = resp
@@ -203,14 +461,10 @@ impl AppState {
             .await
             .context("torrent initialization failed")?;
 
-        // Persist active .torrent for operator visibility/restarts (best effort).
-        let saved_path = self.state_dir.join("active.torrent");
-        if let Err(e) = std::fs::write(&saved_path, &bytes) {
-            warn!(path = %saved_path.display(), error = %e, "could not persist active.torrent");
-        }
-
-        let health = health_from_meta(&meta);
-        self.accounting.lock().await.begin_session(&meta.infohash_hex);
+        let engine_error = handle.error();
+        let health = health_from_meta(&meta, engine_error);
+        self.accounting.lock().begin_session(&meta.infohash_hex);
+        self.flush_accounting().await;
         info!(
             infohash = %meta.infohash_hex,
             name = %meta.name,
@@ -237,8 +491,10 @@ impl AppState {
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
-        let expected_header = format!("Bearer {expected}");
-        if auth == expected_header {
+        let Some(provided) = auth.strip_prefix("Bearer ") else {
+            return Err(StatusCode::UNAUTHORIZED);
+        };
+        if constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
             Ok(())
         } else {
             Err(StatusCode::UNAUTHORIZED)
@@ -247,10 +503,16 @@ impl AppState {
 }
 
 pub fn build_router(state: Arc<AppState>) -> Router {
+    state.ensure_background_tasks();
     Router::new()
         .route("/health", get(handle_health))
         .route("/status", get(handle_status))
-        .route("/torrent", post(handle_upload_torrent))
+        .route(
+            "/torrent",
+            post(handle_upload_torrent)
+                .delete(handle_delete_torrent)
+                .layer(DefaultBodyLimit::max(MAX_TORRENT_UPLOAD_BYTES)),
+        )
         .route("/lease", post(handle_lease))
         .route("/piece/{id}", get(handle_get_piece))
         .route("/ack", post(handle_ack))
@@ -258,29 +520,38 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
-fn health_from_meta(meta: &TorrentMeta) -> HealthResponse {
+fn empty_health_response() -> HealthResponse {
     HealthResponse {
         ok: true,
+        loaded: false,
+        infohash: None,
+        num_pieces: 0,
+        piece_length: 0,
+        total_size: 0,
+        engine_error: None,
+    }
+}
+
+fn health_from_meta(meta: &TorrentMeta, engine_error: Option<String>) -> HealthResponse {
+    HealthResponse {
+        ok: engine_error.is_none(),
         loaded: true,
         infohash: Some(meta.infohash_hex.clone()),
         num_pieces: meta.num_pieces(),
         piece_length: meta.piece_length,
         total_size: meta.total_size,
+        engine_error,
     }
 }
 
-async fn handle_health(State(state): State<Arc<AppState>>) -> Response {
+async fn handle_health(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(code) = state.check_auth(&headers) {
+        return (code, "unauthorized").into_response();
+    }
     let guard = state.torrent.read().await;
     let resp = match guard.as_ref() {
-        Some(loaded) => health_from_meta(&loaded.meta),
-        None => HealthResponse {
-            ok: true,
-            loaded: false,
-            infohash: None,
-            num_pieces: 0,
-            piece_length: 0,
-            total_size: 0,
-        },
+        Some(loaded) => health_from_meta(&loaded.meta, loaded.handle.error()),
+        None => empty_health_response(),
     };
     Json(resp).into_response()
 }
@@ -319,18 +590,12 @@ async fn handle_status(State(state): State<Arc<AppState>>, headers: HeaderMap) -
             rss_bytes,
             disk_free_bytes,
             uptime_sec,
+            engine_error: None,
         })
         .into_response();
     };
 
-    // Drain any deferred reader-drop evictions against the torrent handle.
-    let deferred = loaded.store.take_deferred_evicts();
-    if !deferred.is_empty()
-        && let Err(e) = loaded.handle.evict_pieces(&deferred)
-    {
-        warn!(error = %e, "failed to flush deferred evictions during status");
-    }
-
+    let engine_error = loaded.handle.error();
     let (counts, ready_pieces) = loaded.store.counts_and_ready();
     let stats = loaded.handle.stats();
     let (
@@ -358,11 +623,11 @@ async fn handle_status(State(state): State<Arc<AppState>>, headers: HeaderMap) -
         (0, 0, 0, 0, 0, 0, 0, stats.uploaded_bytes)
     };
 
-    let (lifetime_fetched_bytes, lifetime_uploaded_bytes) = state
-        .accounting
-        .lock()
-        .await
-        .record(&loaded.meta.infohash_hex, fetched_bytes, uploaded_bytes);
+    let (lifetime_fetched_bytes, lifetime_uploaded_bytes) = state.accounting.lock().record(
+        &loaded.meta.infohash_hex,
+        fetched_bytes,
+        uploaded_bytes,
+    );
 
     Json(StatusResponse {
         loaded: true,
@@ -387,6 +652,7 @@ async fn handle_status(State(state): State<Arc<AppState>>, headers: HeaderMap) -
         rss_bytes,
         disk_free_bytes,
         uptime_sec,
+        engine_error,
     })
     .into_response()
 }
@@ -411,6 +677,14 @@ async fn handle_upload_torrent(
     }
 }
 
+async fn handle_delete_torrent(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(code) = state.check_auth(&headers) {
+        return (code, "unauthorized").into_response();
+    }
+    let resp = state.unload_torrent().await;
+    (StatusCode::OK, Json(resp)).into_response()
+}
+
 async fn handle_lease(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -424,21 +698,53 @@ async fn handle_lease(
     let Some(loaded) = guard.as_ref() else {
         return (StatusCode::CONFLICT, "no torrent loaded").into_response();
     };
+    if let Some(err) = loaded.handle.error() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("torrent engine in error state: {err}"),
+        )
+            .into_response();
+    }
 
-    let (selected, cancelled_active, deferred_evicts, counts) =
-        loaded.store.apply_lease(&req.add, &req.cancel, req.seed_only);
+    // Phase 1: remove cancelled/LRU-evicted entries from SlotStore::active (staging slots for scrub).
+    let plan = loaded
+        .store
+        .begin_lease(&req.add, &req.cancel, req.seed_only);
 
-    let mut to_evict = cancelled_active;
-    to_evict.extend(deferred_evicts);
-    if !to_evict.is_empty()
-        && let Err(e) = loaded.handle.evict_pieces(&to_evict)
+    // Phase 2: evict/cancel in librqbit BEFORE scrubbing & reusing physical slots.
+    if !plan.evicted_pieces.is_empty()
+        && let Err(e) = loaded.handle.evict_pieces(&plan.evicted_pieces)
     {
         warn!(error = %e, "evict_pieces during lease failed");
     }
 
+    // Phase 3: scrub reclaimed slots off the async reactor thread and promote queued pieces.
+    let store = loaded.store.clone();
+    let reclaim_slots = plan.reclaim_slots;
+    let (selected, counts) = match tokio::task::spawn_blocking(move || {
+        store.finish_reclaim(reclaim_slots)
+    })
+    .await
+    {
+        Ok(res) => res,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("slot scrub task failed: {e}"),
+            )
+                .into_response();
+        }
+    };
+
+    // Phase 4: activate the newly promoted piece set in librqbit.
     if let Err(e) = loaded.handle.update_selected_pieces(&selected) {
         warn!(error = %e, "update_selected_pieces failed");
-        return (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")).into_response();
+        let code = if loaded.handle.error().is_some() {
+            StatusCode::SERVICE_UNAVAILABLE
+        } else {
+            StatusCode::INTERNAL_SERVER_ERROR
+        };
+        return (code, format!("{e:#}")).into_response();
     }
 
     debug!(
@@ -476,25 +782,43 @@ async fn handle_ack(
         return (StatusCode::CONFLICT, "no torrent loaded").into_response();
     };
 
-    let (evicted_pieces, acked, deferred, selected, counts) =
-        loaded.store.apply_ack(&req.pieces, req.purge);
+    let plan = loaded.store.begin_ack(&req.pieces, req.purge);
 
-    if !evicted_pieces.is_empty()
-        && let Err(e) = loaded.handle.evict_pieces(&evicted_pieces)
+    if !plan.evicted_pieces.is_empty()
+        && let Err(e) = loaded.handle.evict_pieces(&plan.evicted_pieces)
     {
         warn!(error = %e, "evict_pieces during ack failed");
         return (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")).into_response();
     }
 
-    if let Err(e) = loaded.handle.update_selected_pieces(&selected) {
+    let store = loaded.store.clone();
+    let reclaim_slots = plan.reclaim_slots;
+    let (selected, counts) = match tokio::task::spawn_blocking(move || {
+        store.finish_reclaim(reclaim_slots)
+    })
+    .await
+    {
+        Ok(res) => res,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("slot scrub task failed: {e}"),
+            )
+                .into_response();
+        }
+    };
+
+    if loaded.handle.error().is_none()
+        && let Err(e) = loaded.handle.update_selected_pieces(&selected)
+    {
         warn!(error = %e, "update_selected_pieces after ack failed");
         return (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")).into_response();
     }
 
     debug!(
-        acked,
-        evicted = evicted_pieces.len(),
-        deferred,
+        acked = plan.acked,
+        evicted = plan.evicted_pieces.len(),
+        deferred = plan.deferred,
         slots_free = counts.slots_free,
         slots_downloading = counts.slots_downloading,
         slots_ready = counts.slots_ready,
@@ -503,8 +827,8 @@ async fn handle_ack(
     );
 
     Json(AckResponse {
-        acked,
-        deferred,
+        acked: plan.acked,
+        deferred: plan.deferred,
         slots_free: counts.slots_free,
         slots_downloading: counts.slots_downloading,
         slots_ready: counts.slots_ready,
@@ -513,44 +837,87 @@ async fn handle_ack(
     .into_response()
 }
 
-async fn handle_purge(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+async fn handle_purge(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     if let Err(code) = state.check_auth(&headers) {
         return (code, "unauthorized").into_response();
     }
+    let req = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        PurgeRequest::default()
+    } else {
+        match serde_json::from_slice::<PurgeRequest>(&body) {
+            Ok(r) => r,
+            Err(e) => {
+                return (StatusCode::BAD_REQUEST, format!("invalid purge body: {e}"))
+                    .into_response();
+            }
+        }
+    };
+
     let _ctrl = state.ctrl_mu.lock().await;
     let guard = state.torrent.read().await;
     let Some(loaded) = guard.as_ref() else {
         return (StatusCode::CONFLICT, "no torrent loaded").into_response();
     };
 
-    let (evicted_pieces, selected, counts) = loaded.store.purge_seeding();
-    let purged = evicted_pieces.len();
+    let plan = loaded.store.begin_purge(req.include_active);
 
-    if !evicted_pieces.is_empty()
-        && let Err(e) = loaded.handle.evict_pieces(&evicted_pieces)
+    if !plan.evicted_pieces.is_empty()
+        && let Err(e) = loaded.handle.evict_pieces(&plan.evicted_pieces)
     {
         warn!(error = %e, "evict_pieces during purge failed");
-        return (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")).into_response();
+        if loaded.handle.error().is_none() {
+            return (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")).into_response();
+        }
     }
 
-    if let Err(e) = loaded.handle.update_selected_pieces(&selected) {
+    let store = loaded.store.clone();
+    let reclaim_slots = plan.reclaim_slots;
+    let (selected, counts) = match tokio::task::spawn_blocking(move || {
+        store.finish_reclaim(reclaim_slots)
+    })
+    .await
+    {
+        Ok(res) => res,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("slot scrub task failed: {e}"),
+            )
+                .into_response();
+        }
+    };
+
+    if loaded.handle.error().is_none()
+        && let Err(e) = loaded.handle.update_selected_pieces(&selected)
+    {
         warn!(error = %e, "update_selected_pieces after purge failed");
         return (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")).into_response();
     }
 
     info!(
-        purged,
+        purged = plan.purged,
+        include_active = req.include_active,
         slots_free = counts.slots_free,
         slots_seeding = counts.slots_seeding,
-        "purged seeding slots"
+        "purged slots"
     );
 
     Json(PurgeResponse {
-        purged,
+        purged: plan.purged,
         slots_free: counts.slots_free,
         slots_seeding: counts.slots_seeding,
     })
     .into_response()
+}
+
+struct PieceStreamState {
+    guard: Arc<SlotReadGuard>,
+    pos: u64,
+    rem: u64,
 }
 
 async fn handle_get_piece(
@@ -580,7 +947,8 @@ async fn handle_get_piece(
         match parse_byte_range(range_val, total_len) {
             Some((s, e)) => (StatusCode::PARTIAL_CONTENT, s, e),
             None => {
-                let mut resp = (StatusCode::RANGE_NOT_SATISFIABLE, "invalid range").into_response();
+                let mut resp =
+                    (StatusCode::RANGE_NOT_SATISFIABLE, "invalid range").into_response();
                 if let Ok(hv) = HeaderValue::from_str(&format!("bytes */{total_len}")) {
                     resp.headers_mut().insert(header::CONTENT_RANGE, hv);
                 }
@@ -596,28 +964,35 @@ async fn handle_get_piece(
     let content_len = if total_len == 0 { 0 } else { end - start + 1 };
     let sha1_hex = reader_guard.expected_sha1_hex();
 
-    let (tx, rx) = mpsc::channel::<std::io::Result<Bytes>>(4);
-    let stream_guard = reader_guard.clone();
-    tokio::task::spawn_blocking(move || {
-        let mut pos = start;
-        let mut rem = content_len;
-        while rem > 0 {
-            let take = usize::try_from(rem.min(STREAM_CHUNK_BYTES as u64)).unwrap();
-            let mut buf = vec![0u8; take];
-            if let Err(e) = stream_guard.read_at(pos, &mut buf) {
-                let _ = tx.blocking_send(Err(std::io::Error::other(format!("{e:#}"))));
-                return;
-            }
-            if tx.blocking_send(Ok(Bytes::from(buf))).is_err() {
-                // Client disconnected early; SlotReadGuard will drop cleanly here.
-                return;
-            }
-            pos += take as u64;
-            rem -= take as u64;
+    // Stream via `try_unfold` performing short-lived per-256 KiB `spawn_blocking` `pread`s
+    // so WAN socket backpressure never pins a blocking-pool OS thread.
+    let init_state = PieceStreamState {
+        guard: reader_guard,
+        pos: start,
+        rem: content_len,
+    };
+    let stream = futures::stream::try_unfold(init_state, |mut st| async move {
+        if st.rem == 0 {
+            return Ok::<_, std::io::Error>(None);
         }
+        let take = usize::try_from(st.rem.min(STREAM_CHUNK_BYTES as u64)).unwrap();
+        let pos = st.pos;
+        let guard = st.guard.clone();
+        let chunk = tokio::task::spawn_blocking(move || {
+            let mut buf = vec![0u8; take];
+            guard
+                .read_at(pos, &mut buf)
+                .map_err(|e| std::io::Error::other(format!("{e:#}")))?;
+            Ok::<Bytes, std::io::Error>(Bytes::from(buf))
+        })
+        .await
+        .map_err(|e| std::io::Error::other(format!("piece read task join error: {e}")))??;
+
+        st.pos += take as u64;
+        st.rem -= take as u64;
+        Ok(Some((chunk, st)))
     });
 
-    let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
     let mut resp = Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, "application/octet-stream")
@@ -671,7 +1046,10 @@ fn read_rss_bytes() -> u64 {
     let Ok(statm) = std::fs::read_to_string("/proc/self/statm") else {
         return 0;
     };
-    let Some(resident_pages) = statm.split_whitespace().nth(1).and_then(|s| s.parse::<u64>().ok())
+    let Some(resident_pages) = statm
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u64>().ok())
     else {
         return 0;
     };
@@ -683,7 +1061,7 @@ fn read_rss_bytes() -> u64 {
     resident_pages.saturating_mul(page_size as u64)
 }
 
-fn statvfs_free_bytes(path: &Path) -> u64 {
+pub(crate) fn statvfs_free_bytes(path: &Path) -> u64 {
     let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) else {
         return 0;
     };
@@ -697,15 +1075,466 @@ fn statvfs_free_bytes(path: &Path) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_byte_range;
+    use std::net::{Ipv4Addr, SocketAddr};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use axum::http::StatusCode;
+    use bt_common::api::{
+        AckRequest, AckResponse, HealthResponse, LeaseRequest, LeaseResponse, PurgeRequest,
+        PurgeResponse, StatusResponse,
+    };
+    use librqbit::{
+        AddTorrent, AddTorrentOptions, ListenerMode, ListenerOptions, Session, SessionOptions,
+    };
+    use sha1::{Digest, Sha1};
+    use tempfile::tempdir;
+    use tokio_util::sync::CancellationToken;
+
+    use super::{AppState, build_router, constant_time_eq, parse_byte_range};
+
+    fn make_single_file_torrent(name: &str, data: &[u8], piece_len: usize) -> Vec<u8> {
+        let mut pieces = Vec::new();
+        for chunk in data.chunks(piece_len) {
+            pieces.extend_from_slice(&Sha1::digest(chunk));
+        }
+        let mut t = Vec::new();
+        t.extend_from_slice(b"d4:infod6:lengthi");
+        t.extend_from_slice(data.len().to_string().as_bytes());
+        t.extend_from_slice(b"e4:name");
+        t.extend_from_slice(format!("{}:{name}", name.len()).as_bytes());
+        t.extend_from_slice(format!("12:piece lengthi{piece_len}e6:pieces").as_bytes());
+        t.extend_from_slice(format!("{}:", pieces.len()).as_bytes());
+        t.extend_from_slice(&pieces);
+        t.extend_from_slice(b"ee");
+        t
+    }
 
     #[test]
-    fn parses_ranges_accurately() {
+    fn parses_ranges_accurately_and_ct_eq_works() {
         assert_eq!(parse_byte_range("bytes=0-9", 100), Some((0, 9)));
         assert_eq!(parse_byte_range("bytes=50-", 100), Some((50, 99)));
         assert_eq!(parse_byte_range("bytes=90-500", 100), Some((90, 99)));
         assert_eq!(parse_byte_range("bytes=-10", 100), Some((90, 99)));
         assert_eq!(parse_byte_range("bytes=100-101", 100), None);
         assert_eq!(parse_byte_range("bytes=20-10", 100), None);
+
+        assert!(constant_time_eq(b"secret-123", b"secret-123"));
+        assert!(!constant_time_eq(b"secret-123", b"secret-124"));
+        assert!(!constant_time_eq(b"secret", b"secret-longer"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn auth_delete_purge_multi_chunk_stream_and_seeder_retention() {
+        let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+        let tmp = tempdir().unwrap();
+        let seed_dir = tmp.path().join("seed");
+        let cache_dir = tmp.path().join("cache");
+        let state_dir = tmp.path().join("state");
+        std::fs::create_dir_all(&seed_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        // 2 pieces of 600 KiB each (> 256 KiB STREAM_CHUNK_BYTES so try_unfold spans 3 chunks!)
+        let piece_len = 600 * 1024;
+        let data: Vec<u8> = (0..(piece_len * 2))
+            .map(|i| ((i * 29 + 11) % 251) as u8)
+            .collect();
+        std::fs::write(seed_dir.join("big.bin"), &data).unwrap();
+        let t_bytes = make_single_file_torrent("big.bin", &data, piece_len);
+
+        // Pre-plant a stale `.slots` file to verify cleanup on load.
+        let stale_slots = cache_dir.join("cache-deadbeefcafe.slots");
+        std::fs::write(&stale_slots, b"stale").unwrap();
+
+        let cancel = CancellationToken::new();
+
+        // Start a 100% seeder session
+        let seeder_session = Session::new_with_opts(
+            seed_dir.clone(),
+            SessionOptions {
+                dht: None,
+                disable_trackers: true,
+                fastresume: false,
+                persistence: None,
+                listen: Some(ListenerOptions {
+                    mode: ListenerMode::TcpOnly,
+                    listen_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                    enable_upnp_port_forwarding: false,
+                    ipv4_only: true,
+                    ..Default::default()
+                }),
+                cancellation_token: Some(cancel.clone()),
+                disable_local_service_discovery: true,
+                ipv4_only: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let seeder_handle = seeder_session
+            .add_torrent(
+                AddTorrent::from_bytes(t_bytes.clone()),
+                Some(AddTorrentOptions {
+                    overwrite: true,
+                    output_folder: Some(seed_dir.to_string_lossy().into_owned()),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap()
+            .into_handle()
+            .unwrap();
+        seeder_handle.wait_until_completed().await.unwrap();
+        let seeder_addr = seeder_session.listen_addr().unwrap();
+
+        // Start bt-windowd
+        let worker_session = Session::new_with_opts(
+            cache_dir.clone(),
+            SessionOptions {
+                dht: None,
+                disable_trackers: true,
+                fastresume: false,
+                persistence: None,
+                listen: Some(ListenerOptions {
+                    mode: ListenerMode::TcpOnly,
+                    listen_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                    enable_upnp_port_forwarding: false,
+                    ipv4_only: true,
+                    ..Default::default()
+                }),
+                cancellation_token: Some(cancel.clone()),
+                disable_local_service_discovery: true,
+                ipv4_only: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let state = Arc::new(AppState::new(
+            worker_session,
+            2,
+            true,
+            false,
+            cache_dir.clone(),
+            state_dir.clone(),
+            Some("tok-xyz".to_string()),
+            16,
+            vec![seeder_addr],
+        ));
+        let listener = tokio::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_cancel = cancel.clone();
+        let router = build_router(state.clone());
+        let srv_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, router)
+                .with_graceful_shutdown(async move { srv_cancel.cancelled().await })
+                .await;
+        });
+
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://{addr}");
+
+        // 1. Unauthenticated GET /health returns 401 when --token is set.
+        let unauth = http.get(format!("{base}/health")).send().await.unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // 2. POST /torrent sweeps stale .slots and saves active.torrent.
+        let health: HealthResponse = http
+            .post(format!("{base}/torrent"))
+            .bearer_auth("tok-xyz")
+            .body(t_bytes.clone())
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(health.ok && health.loaded);
+        assert_eq!(health.engine_error, None);
+        assert!(!stale_slots.exists());
+        assert!(state_dir.join("active.torrent").exists());
+
+        // 3. Lease piece 0, wait for download,verify 100% seeder stays connected when slots_downloading == 0!
+        let lr: LeaseResponse = http
+            .post(format!("{base}/lease"))
+            .bearer_auth("tok-xyz")
+            .json(&LeaseRequest {
+                add: vec![0],
+                cancel: vec![],
+                seed_only: false,
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(lr.slots_downloading, 1);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let st: StatusResponse = http
+                .get(format!("{base}/status"))
+                .bearer_auth("tok-xyz")
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if st.ready_pieces.contains(&0) {
+                // Give chunk requester loop a moment while slots_downloading == 0: seeder must stay live!
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                let st2: StatusResponse = http
+                    .get(format!("{base}/status"))
+                    .bearer_auth("tok-xyz")
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                assert_eq!(st2.active_peers, 1, "seeder should remain connected while idle");
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "piece 0 download timed out");
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+
+        // 4. Stream full 600 KiB piece (3 x 256 KiB try_unfold chunks) and Range slice.
+        let full_bytes = http
+            .get(format!("{base}/piece/0"))
+            .bearer_auth("tok-xyz")
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert_eq!(full_bytes.as_ref(), &data[..piece_len]);
+
+        let range_resp = http
+            .get(format!("{base}/piece/0"))
+            .bearer_auth("tok-xyz")
+            .header(reqwest::header::RANGE, "bytes=300000-300099")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(range_resp.status(), StatusCode::PARTIAL_CONTENT);
+        let range_bytes = range_resp.bytes().await.unwrap();
+        assert_eq!(range_bytes.as_ref(), &data[300_000..300_100]);
+
+        // 5. Deferred eviction via background `deferred_notify` task (without unlocked `/status` drain):
+        // Hold a SlotReadGuard on piece 0, ack with purge=true (deferred=1), drop guard, and verify
+        // background task automatically reclaims the slot.
+        let held_reader = {
+            let g = state.torrent.read().await;
+            g.as_ref().unwrap().store.acquire_reader(0).unwrap()
+        };
+        let ack_def: AckResponse = http
+            .post(format!("{base}/ack"))
+            .bearer_auth("tok-xyz")
+            .json(&AckRequest {
+                pieces: vec![0],
+                purge: true,
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(ack_def.deferred, 1);
+        drop(held_reader);
+
+        let reclaim_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let st: StatusResponse = http
+                .get(format!("{base}/status"))
+                .bearer_auth("tok-xyz")
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if st.slots_free == 2 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < reclaim_deadline,
+                "background deferred eviction did not free slot"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // 6. Re-lease piece 0, ack without purge (Seeding), then test empty-body /purge vs include_active /purge.
+        http.post(format!("{base}/lease"))
+            .bearer_auth("tok-xyz")
+            .json(&LeaseRequest {
+                add: vec![0],
+                cancel: vec![],
+                seed_only: false,
+            })
+            .send()
+            .await
+            .unwrap();
+        let redownload_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let st: StatusResponse = http
+                .get(format!("{base}/status"))
+                .bearer_auth("tok-xyz")
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if st.ready_pieces.contains(&0) {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < redownload_deadline);
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        let ack_resp: AckResponse = http
+            .post(format!("{base}/ack"))
+            .bearer_auth("tok-xyz")
+            .json(&AckRequest {
+                pieces: vec![0],
+                purge: false,
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(ack_resp.slots_seeding, 1);
+
+        let pr_seeding: PurgeResponse = http
+            .post(format!("{base}/purge"))
+            .bearer_auth("tok-xyz")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(pr_seeding.purged, 1);
+        assert_eq!(pr_seeding.slots_free, 2);
+
+        // Lease pieces 0 & 1, then purge with include_active=true.
+        http.post(format!("{base}/lease"))
+            .bearer_auth("tok-xyz")
+            .json(&LeaseRequest {
+                add: vec![0, 1],
+                cancel: vec![],
+                seed_only: false,
+            })
+            .send()
+            .await
+            .unwrap();
+
+        let pr_active: PurgeResponse = http
+            .post(format!("{base}/purge"))
+            .bearer_auth("tok-xyz")
+            .json(&PurgeRequest {
+                include_active: true,
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(pr_active.purged, 2);
+        assert_eq!(pr_active.slots_free, 2);
+
+        // 7. Induce fatal engine error -> verify /health (ok=false), /status (engine_error),
+        // /lease (503), and recovery via POST /torrent with the same infohash!
+        {
+            let g = state.torrent.read().await;
+            g.as_ref()
+                .unwrap()
+                .handle
+                .stop_with_error(anyhow::anyhow!("simulated ENOSPC fatal error"));
+        }
+        let err_health: HealthResponse = http
+            .get(format!("{base}/health"))
+            .bearer_auth("tok-xyz")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(!err_health.ok);
+        assert!(
+            err_health
+                .engine_error
+                .as_deref()
+                .is_some_and(|s| s.contains("simulated ENOSPC"))
+        );
+
+        let lease_503 = http
+            .post(format!("{base}/lease"))
+            .bearer_auth("tok-xyz")
+            .json(&LeaseRequest {
+                add: vec![0],
+                cancel: vec![],
+                seed_only: false,
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(lease_503.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        // Same-infohash POST /torrent recovers the errored engine!
+        let recovered: HealthResponse = http
+            .post(format!("{base}/torrent"))
+            .bearer_auth("tok-xyz")
+            .body(t_bytes.clone())
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(recovered.ok && recovered.loaded);
+        assert_eq!(recovered.engine_error, None);
+
+        // 8. Flush accounting and DELETE /torrent, then load a different torrent.
+        state.flush_accounting().await;
+        assert!(state_dir.join("accounting.json").exists());
+
+        let del_health: HealthResponse = http
+            .delete(format!("{base}/torrent"))
+            .bearer_auth("tok-xyz")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(!del_health.loaded);
+        assert!(!state_dir.join("active.torrent").exists());
+
+        let t2_bytes = make_single_file_torrent("other.bin", &[7u8; 64 * 1024], 64 * 1024);
+        let up2 = http
+            .post(format!("{base}/torrent"))
+            .bearer_auth("tok-xyz")
+            .body(t2_bytes)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(up2.status(), StatusCode::OK);
+
+        cancel.cancel();
+        let _ = srv_task.await;
     }
 }

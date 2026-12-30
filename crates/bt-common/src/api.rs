@@ -8,6 +8,8 @@ pub struct HealthResponse {
     pub num_pieces: u32,
     pub piece_length: u64,
     pub total_size: u64,
+    #[serde(default)]
+    pub engine_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -37,6 +39,8 @@ pub struct StatusResponse {
     pub rss_bytes: u64,
     pub disk_free_bytes: u64,
     pub uptime_sec: u64,
+    #[serde(default)]
+    pub engine_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -77,6 +81,12 @@ pub struct AckResponse {
     pub slots_ready: usize,
     #[serde(default)]
     pub slots_seeding: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PurgeRequest {
+    #[serde(default)]
+    pub include_active: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
