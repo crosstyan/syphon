@@ -1,0 +1,66 @@
+// Build all 4 release binaries (static musl workers + host glibc tools) into dist/.
+// Compile to zero-bashism POSIX sh with:
+//   amber build --target posix --no-proc bshchk deploy/build-dist.ab deploy/build-dist.sh
+
+import { env_var_get, is_command } from "std/env"
+import { dir_create, file_chmod } from "std/fs"
+
+fun env_or(name: Text, fallback: Text): Text {
+    const val = env_var_get(name) failed {
+        return fallback
+    }
+    if val == "" {
+        return fallback
+    }
+    return val
+}
+
+fun die(msg: Text): Null {
+    trust $ printf '%s\n' "error: {msg}" >&2 $
+    exit(1)
+}
+
+fun install_bin(src: Text, dst: Text): Null? {
+    const tmp = "{dst}.tmp"
+    $ cp "{src}" "{tmp}" $?
+    file_chmod(tmp, "0755")?
+    $ mv -f "{tmp}" "{dst}" $?
+}
+
+main {
+    if not is_command("cargo") {
+        die("'cargo' is required on PATH")
+    }
+
+    const script_dir = trust $ CDPATH='' cd -- "\$(dirname -- "\$0")" && pwd $
+    const repo_root = trust $ CDPATH='' cd -- "{script_dir}/.." && pwd $
+    const out_dir = env_or("OUT_DIR", "{repo_root}/dist")
+    const target_dir = env_or("CARGO_TARGET_DIR", "{repo_root}/target")
+    const musl_target = env_or("MUSL_TARGET", "x86_64-unknown-linux-musl")
+
+    if is_command("rustup") {
+        $ rustup target list --installed | grep -qx "{musl_target}" $ failed {
+            die("Rust target '{musl_target}' is not installed (run: rustup target add {musl_target})")
+        }
+    }
+
+    dir_create(out_dir)?
+
+    echo("==> Building static musl binaries ({musl_target}) into {target_dir}")
+    $ cargo build --manifest-path "{repo_root}/Cargo.toml" --target-dir "{target_dir}" --release --target "{musl_target}" -p bt-windowd -p bt-wg-bridge $ failed {
+        die("musl release build failed")
+    }
+
+    echo("==> Building host glibc binaries into {target_dir}")
+    $ cargo build --manifest-path "{repo_root}/Cargo.toml" --target-dir "{target_dir}" --release -p bt-haul -p bt-wg-bridge $ failed {
+        die("host release build failed")
+    }
+
+    install_bin("{target_dir}/{musl_target}/release/bt-windowd", "{out_dir}/bt-windowd")?
+    install_bin("{target_dir}/{musl_target}/release/bt-wg-bridge", "{out_dir}/bt-wg-bridge-musl")?
+    install_bin("{target_dir}/release/bt-wg-bridge", "{out_dir}/bt-wg-bridge")?
+    install_bin("{target_dir}/release/bt-haul", "{out_dir}/bt-haul")?
+
+    echo("==> Installed 4 release binaries in {out_dir}:")
+    trust $ ls -lh "{out_dir}/bt-windowd" "{out_dir}/bt-wg-bridge-musl" "{out_dir}/bt-wg-bridge" "{out_dir}/bt-haul" $
+}

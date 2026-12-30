@@ -1,0 +1,403 @@
+// Generate Unified WireGuard (wg0, 10.99.0.0/24) keypairs, per-link PresharedKeys,
+// and node configs for the unified-wg fleet:
+//   hub-1 (.2), worker-1 (.3), worker-2 (.4), worker-3 (.5), worker-4 (.6), and home (.10).
+//
+// Compile to zero-bashism POSIX sh with:
+//   amber build --target posix --no-proc bshchk deploy/gen-wg-fleet.ab deploy/gen-wg-fleet.sh
+//
+// Environment overrides:
+//   OUT_DIR=./deploy/wg-out       Output directory (gitignored, chmod 0700)
+//   WG_PORT=51820                 WireGuard UDP listen port
+//   HUB_NODE=hub-1               Primary WG hub (hub-1 | worker-4 | worker-1 | worker-2 | worker-3)
+//   RELAY_VIA_HUB1=""           Optional space/comma-separated spokes relayed via hub-1
+//                                 when HUB_NODE != hub-1 (e.g. "worker-1 worker-2")
+//   VM_MTU=1420                   MTU on VM-to-VM UDP WireGuard interfaces
+//   HOME_MTU=1320                 MTU on home wg0 (1320 + 32 WG + 2 frame = 1354 B fits 1 TCP MSS)
+//   HOME_VIA_BRIDGE=1             1: home peers via local bt-wg-bridge (127.0.0.1:WG_PORT);
+//                                 0: home peers directly to HUB_PUB_IP:WG_PORT
+//   HUB1_PUB_IP=198.51.100.10
+//   WORKER1_PUB_IP=198.51.100.11
+//   WORKER2_PUB_IP=198.51.100.12
+//   WORKER3_PUB_IP=198.51.100.13
+//   WORKER4_PUB_IP=203.0.113.14
+
+import { array_contains } from "std/array"
+import { env_var_get, is_command } from "std/env"
+import { dir_create, file_chmod, file_exists, file_read, file_write } from "std/fs"
+import { replace, split_words, trim } from "std/text"
+
+fun env_or(name: Text, fallback: Text): Text {
+    const val = env_var_get(name) failed {
+        return fallback
+    }
+    if val == "" {
+        return fallback
+    }
+    return val
+}
+
+fun die(msg: Text): Null {
+    trust $ printf '%s\n' "error: {msg}" >&2 $
+    exit(1)
+}
+
+fun vm_wg_ip(node: Text): Text {
+    if {
+        node == "hub-1": return "10.99.0.2"
+        node == "worker-1": return "10.99.0.3"
+        node == "worker-2": return "10.99.0.4"
+        node == "worker-3": return "10.99.0.5"
+        node == "worker-4": return "10.99.0.6"
+        else: return ""
+    }
+}
+
+fun vm_pub_ip(
+    node: Text,
+    hub1_ip: Text,
+    worker1_ip: Text,
+    worker2_ip: Text,
+    worker3_ip: Text,
+    worker4_ip: Text
+): Text {
+    if {
+        node == "hub-1": return hub1_ip
+        node == "worker-1": return worker1_ip
+        node == "worker-2": return worker2_ip
+        node == "worker-3": return worker3_ip
+        node == "worker-4": return worker4_ip
+        else: return ""
+    }
+}
+
+fun ensure_keypair(keys_dir: Text, node: Text): Null? {
+    const key_path = "{keys_dir}/{node}.key"
+    const pub_path = "{keys_dir}/{node}.pub"
+    if not file_exists(key_path) {
+        $ wg genkey > "{key_path}" $?
+        file_chmod(key_path, "0600")?
+    }
+    $ wg pubkey < "{key_path}" > "{pub_path}" $?
+    file_chmod(pub_path, "0600")?
+}
+
+fun read_priv(keys_dir: Text, node: Text): Text? {
+    return trim(file_read("{keys_dir}/{node}.key")?)
+}
+
+fun read_pub(keys_dir: Text, node: Text): Text? {
+    return trim(file_read("{keys_dir}/{node}.pub")?)
+}
+
+fun ensure_psk(keys_dir: Text, a: Text, b: Text): Text? {
+    const pair = a < b then "{a}-{b}" else "{b}-{a}"
+    const psk_path = "{keys_dir}/psk-{pair}.psk"
+    if not file_exists(psk_path) {
+        $ wg genpsk > "{psk_path}" $?
+        file_chmod(psk_path, "0600")?
+    }
+    return trim(file_read(psk_path)?)
+}
+
+fun append_csv(existing: Text, item: Text): Text {
+    if existing == "" {
+        return item
+    }
+    return "{existing}, {item}"
+}
+
+main {
+    if not is_command("wg") {
+        die("'wg' (wireguard-tools) is required on PATH")
+    }
+
+    const out_dir = env_or("OUT_DIR", "./deploy/wg-out")
+    const wg_port = env_or("WG_PORT", "51820")
+    const hub_node = env_or("HUB_NODE", "hub-1")
+    const vm_mtu = env_or("VM_MTU", "1420")
+    const home_mtu = env_or("HOME_MTU", "1320")
+    const home_via_bridge = env_or("HOME_VIA_BRIDGE", "1")
+
+    const hub1_pub_ip = env_or("HUB1_PUB_IP", "198.51.100.10")
+    const worker1_pub_ip = env_or("WORKER1_PUB_IP", "198.51.100.11")
+    const worker2_pub_ip = env_or("WORKER2_PUB_IP", "198.51.100.12")
+    const worker3_pub_ip = env_or("WORKER3_PUB_IP", "198.51.100.13")
+    const worker4_pub_ip = env_or("WORKER4_PUB_IP", "203.0.113.14")
+
+    if hub_node == "legacy-hub" {
+        die("HUB_NODE='legacy-hub' is decommissioned; choose one of: hub-1 worker-4 worker-1 worker-2 worker-3")
+    }
+
+    const vms = ["hub-1", "worker-1", "worker-2", "worker-3", "worker-4"]
+    if not array_contains(vms, hub_node) {
+        die("invalid HUB_NODE='{hub_node}' (allowed VM hubs: hub-1 worker-4 worker-1 worker-2 worker-3)")
+    }
+
+    // Parse optional RELAY_VIA_HUB1 spokes (only active when HUB_NODE != "hub-1").
+    const raw_relay = replace(env_or("RELAY_VIA_HUB1", ""), ",", " ")
+    let relayed_spokes = [Text]
+    for tok in split_words(raw_relay) {
+        if tok == "" or tok == "none" {
+            continue
+        }
+        if tok == "legacy-hub" {
+            die("RELAY_VIA_HUB1 target 'legacy-hub' is decommissioned")
+        }
+        if not array_contains(vms, tok) {
+            die("invalid RELAY_VIA_HUB1 target '{tok}'")
+        }
+        if tok == "hub-1" or tok == hub_node {
+            die("RELAY_VIA_HUB1 target '{tok}' cannot be 'hub-1' or HUB_NODE ('{hub_node}')")
+        }
+        if array_contains(relayed_spokes, tok) {
+            die("duplicate RELAY_VIA_HUB1 target '{tok}'")
+        }
+        if hub_node != "hub-1" {
+            relayed_spokes += [tok]
+        }
+    }
+
+    let relay_summary = "none"
+    if len(relayed_spokes) > 0 {
+        let rs = ""
+        for sp in relayed_spokes {
+            rs = rs == "" then sp else "{rs} {sp}"
+        }
+        relay_summary = rs
+    }
+
+    const keys_dir = "{out_dir}/keys"
+    const conf_dir = "{out_dir}/conf"
+    trust $ umask 077 $
+    dir_create(keys_dir)?
+    dir_create(conf_dir)?
+    $ chmod 0700 "{out_dir}" "{keys_dir}" "{conf_dir}" $?
+
+    const all_nodes = ["hub-1", "worker-1", "worker-2", "worker-3", "worker-4", "home"]
+    for n in all_nodes {
+        ensure_keypair(keys_dir, n)?
+    }
+
+    const hub_wg_ip = vm_wg_ip(hub_node)
+    const hub_pub_ip = vm_pub_ip(
+        hub_node,
+        hub1_pub_ip,
+        worker1_pub_ip,
+        worker2_pub_ip,
+        worker3_pub_ip,
+        worker4_pub_ip
+    )
+    const hub_priv = read_priv(keys_dir, hub_node)?
+    const hub_pub = read_pub(keys_dir, hub_node)?
+    const forward_postup = "sysctl -qw net.ipv4.ip_forward=1 net.ipv4.conf.all.send_redirects=0 net.ipv4.conf.%i.send_redirects=0"
+
+    // Build dynamic nftables allowlist of direct peer public IPs on HUB_NODE.
+    let hub_peer_ips = ""
+    for vm in vms {
+        if vm == hub_node or array_contains(relayed_spokes, vm) {
+            continue
+        }
+        const pip = vm_pub_ip(
+            vm,
+            hub1_pub_ip,
+            worker1_pub_ip,
+            worker2_pub_ip,
+            worker3_pub_ip,
+            worker4_pub_ip
+        )
+        hub_peer_ips = append_csv(hub_peer_ips, pip)
+    }
+
+    // -----------------------------------------------------------------------
+    // 1. Primary Hub (${hub_node})
+    // -----------------------------------------------------------------------
+    const home_pub = read_pub(keys_dir, "home")?
+    const psk_hub_home = ensure_psk(keys_dir, hub_node, "home")?
+    const home_note = home_via_bridge == "1"
+        then "via local bt-wg-bridge server 127.0.0.1:51821 -> 127.0.0.1:{wg_port}"
+        else "direct UDP peer"
+
+    let hub_conf = "# {hub_node} hub ({hub_wg_ip}/24, pub {hub_pub_ip}) — HUB_NODE=\"{hub_node}\" RELAY_VIA_HUB1=\"{relay_summary}\"
+# Ensure nftables allows:
+#   chain input:   iifname \"lo\" accept
+#   chain input:   udp dport {wg_port} ip saddr \{ {hub_peer_ips} } accept
+#   chain input:   iifname \"wg0\" accept
+#   chain forward: iifname \"wg0\" oifname \"wg0\" accept
+[Interface]
+Address = {hub_wg_ip}/24
+ListenPort = {wg_port}
+MTU = {vm_mtu}
+PrivateKey = {hub_priv}
+PostUp = {forward_postup}
+
+# home ({home_note})
+[Peer]
+PublicKey = {home_pub}
+PresharedKey = {psk_hub_home}
+AllowedIPs = 10.99.0.10/32"
+
+    for vm in vms {
+        if vm == hub_node or array_contains(relayed_spokes, vm) {
+            continue
+        }
+        const peer_pub = read_pub(keys_dir, vm)?
+        const peer_psk = ensure_psk(keys_dir, hub_node, vm)?
+        const peer_wg = vm_wg_ip(vm)
+        const peer_pip = vm_pub_ip(
+            vm,
+            hub1_pub_ip,
+            worker1_pub_ip,
+            worker2_pub_ip,
+            worker3_pub_ip,
+            worker4_pub_ip
+        )
+        let allowed = "{peer_wg}/32"
+        if vm == "hub-1" and len(relayed_spokes) > 0 {
+            for rsp in relayed_spokes {
+                const rsp_wg = vm_wg_ip(rsp)
+                allowed = "{allowed}, {rsp_wg}/32"
+            }
+        }
+        hub_conf += "
+
+# {vm} ({peer_pip})
+[Peer]
+PublicKey = {peer_pub}
+PresharedKey = {peer_psk}
+AllowedIPs = {allowed}"
+    }
+
+    const hub_conf_path = "{conf_dir}/{hub_node}-wg0.conf"
+    file_write(hub_conf_path, hub_conf)?
+    file_chmod(hub_conf_path, "0600")?
+
+    // -----------------------------------------------------------------------
+    // 2. Spokes (and hub-1 L3 sub-relay when HUB_NODE != hub-1)
+    // -----------------------------------------------------------------------
+    const hub1_pub = read_pub(keys_dir, "hub-1")?
+    for vm in vms {
+        if vm == hub_node {
+            continue
+        }
+        const vm_wg = vm_wg_ip(vm)
+        const vm_priv = read_priv(keys_dir, vm)?
+
+        if vm == "hub-1" and len(relayed_spokes) > 0 {
+            let relay_ips = hub_pub_ip
+            for rsp in relayed_spokes {
+                const rsp_pip = vm_pub_ip(
+                    rsp,
+                    hub1_pub_ip,
+                    worker1_pub_ip,
+                    worker2_pub_ip,
+                    worker3_pub_ip,
+                    worker4_pub_ip
+                )
+                relay_ips = append_csv(relay_ips, rsp_pip)
+            }
+            const psk_hub1_hub = ensure_psk(keys_dir, "hub-1", hub_node)?
+            let zconf = "# hub-1 ({vm_wg}/24, pub {hub1_pub_ip}) — L3 sub-relay for RELAY_VIA_HUB1=\"{relay_summary}\"
+# Ensure nftables allows:
+#   chain input:   udp dport {wg_port} ip saddr \{ {relay_ips} } accept
+#   chain input:   iifname \"wg0\" accept
+#   chain forward: iifname \"wg0\" oifname \"wg0\" accept
+[Interface]
+Address = {vm_wg}/24
+ListenPort = {wg_port}
+MTU = {vm_mtu}
+PrivateKey = {vm_priv}
+PostUp = {forward_postup}
+
+# {hub_node} hub ({hub_pub_ip})
+[Peer]
+PublicKey = {hub_pub}
+PresharedKey = {psk_hub1_hub}
+Endpoint = {hub_pub_ip}:{wg_port}
+AllowedIPs = 10.99.0.0/24
+PersistentKeepalive = 25"
+
+            for rsp in relayed_spokes {
+                const rsp_pub = read_pub(keys_dir, rsp)?
+                const rsp_psk = ensure_psk(keys_dir, "hub-1", rsp)?
+                const rsp_wg = vm_wg_ip(rsp)
+                const rsp_pip = vm_pub_ip(
+                    rsp,
+                    hub1_pub_ip,
+                    worker1_pub_ip,
+                    worker2_pub_ip,
+                    worker3_pub_ip,
+                    worker4_pub_ip
+                )
+                zconf += "
+
+# {rsp} ({rsp_pip}) spoke relayed via hub-1
+[Peer]
+PublicKey = {rsp_pub}
+PresharedKey = {rsp_psk}
+AllowedIPs = {rsp_wg}/32"
+            }
+
+            const zpath = "{conf_dir}/hub-1-wg0.conf"
+            file_write(zpath, zconf)?
+            file_chmod(zpath, "0600")?
+            continue
+        }
+
+        const via_hub1 = array_contains(relayed_spokes, vm)
+        const upstream_name = via_hub1 then "hub-1" else hub_node
+        const upstream_pub = via_hub1 then hub1_pub else hub_pub
+        const upstream_ip = via_hub1 then hub1_pub_ip else hub_pub_ip
+        const upstream_psk = ensure_psk(keys_dir, vm, upstream_name)?
+
+        const sconf = "# {vm} ({vm_wg}/24) -> peered with {upstream_name} ({upstream_ip}:{wg_port})
+[Interface]
+Address = {vm_wg}/24
+MTU = {vm_mtu}
+PrivateKey = {vm_priv}
+
+[Peer]
+PublicKey = {upstream_pub}
+PresharedKey = {upstream_psk}
+Endpoint = {upstream_ip}:{wg_port}
+AllowedIPs = 10.99.0.0/24
+PersistentKeepalive = 25"
+
+        const spath = "{conf_dir}/{vm}-wg0.conf"
+        file_write(spath, sconf)?
+        file_chmod(spath, "0600")?
+    }
+
+    // -----------------------------------------------------------------------
+    // 3. home (10.99.0.10/24) — MTU 1320 + fail-closed blackhole fallback
+    // -----------------------------------------------------------------------
+    const home_priv = read_priv(keys_dir, "home")?
+    const default_home_ep = home_via_bridge == "1"
+        then "127.0.0.1:{wg_port}"
+        else "{hub_pub_ip}:{wg_port}"
+    const home_ep = env_or("HOME_ENDPOINT", default_home_ep)
+
+    const home_conf = "# home (10.99.0.10/24) -> {home_ep} -> {hub_node} hub ({hub_pub_ip})
+# AllowedIPs is strictly 10.99.0.0/24 so host default route, socks-proxy, and local namespaces remain untouched.
+# MTU = {home_mtu} ensures framed WG packets ({home_mtu} + 32 WG + 2 frame) fit inside 1 outer TCP MSS.
+# PostUp installs a persistent metric-9999 blackhole route so 10.99.0.0/24 fails closed if wg0 drops
+# (remove manually with: ip route del blackhole 10.99.0.0/24 metric 9999).
+[Interface]
+Address = 10.99.0.10/24
+MTU = {home_mtu}
+PrivateKey = {home_priv}
+PostUp = ip route replace blackhole 10.99.0.0/24 metric 9999
+
+[Peer]
+PublicKey = {hub_pub}
+PresharedKey = {psk_hub_home}
+Endpoint = {home_ep}
+AllowedIPs = 10.99.0.0/24
+PersistentKeepalive = 25"
+
+    const home_path = "{conf_dir}/home-wg0.conf"
+    file_write(home_path, home_conf)?
+    file_chmod(home_path, "0600")?
+
+    echo("Generated Unified WireGuard fleet configs in {conf_dir} (HUB_NODE=\"{hub_node}\", RELAY_VIA_HUB1=\"{relay_summary}\"):")
+    trust $ ls -la "{conf_dir}" $
+}

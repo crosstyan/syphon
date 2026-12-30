@@ -1,0 +1,27 @@
+# Example OpenRC configuration for /etc/conf.d/bt-windowd (chmod 0600)
+#
+# Bind HTTP API strictly to this node's wg0 overlay IP (or 127.0.0.1 if accessed
+# via local proxy exit). NEVER bind 0.0.0.0:65225 on a public-IP interface.
+BT_LISTEN="10.99.0.2:65225"
+
+# Public BitTorrent swarm TCP + DHT UDP port
+BT_PORT="6891"
+
+# Fixed NVMe slot pool cap (disk cap = BT_SLOTS * piece_length; verify writable /srv/bt first)
+BT_SLOTS="192"
+BT_CACHE_DIR="/srv/bt"
+BT_STATE_DIR="/var/lib/bt-windowd"
+
+# Optional unprivileged service user[:group] (e.g. "bt-windowd:bt-windowd")
+# BT_USER="bt-windowd:bt-windowd"
+
+# Static Bearer token required on HTTP API calls (generate with: openssl rand -hex 24)
+BT_WINDOWD_TOKEN="replace-with-openssl-rand-hex-24"
+
+# Optional initial .torrent path (omit to use POST /torrent + active.torrent auto-reload)
+# BT_TORRENT="/var/lib/bt-windowd/initial.torrent"
+
+BT_PEER_LIMIT="160"
+BT_CONNECT_TIMEOUT="3"
+BT_MAX_UPLOAD_MIB="12"
+BT_WORKER_THREADS="1"

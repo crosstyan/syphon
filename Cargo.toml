@@ -1,5 +1,11 @@
 [workspace]
 resolver = "2"
+default-members = [
+    "crates/bt-common",
+    "crates/bt-windowd",
+    "crates/bt-haul",
+    "crates/bt-wg-bridge",
+]
 members = [
     "crates/bt-common",
     "crates/bt-windowd",

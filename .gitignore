@@ -1,2 +1,31 @@
-target/
+# Cargo build outputs & compiled distribution binaries
+/target/
+/dist/
+
+# Generated WireGuard fleet keys, PSKs & node configs (chmod 0700/0600 local-only)
+/deploy/wg-out/
+*.key
+*.psk
+
+# Runtime logs, NVMe slot caches & mutable daemon/haul state
 *.log
+*.slots
+bt-haul-state.json
+bt-haul-state*.json
+accounting.json
+active.torrent
+
+# Local environment & secret overrides (keep committed *.example templates)
+.env
+.env.*
+!.env.example
+!*.example
+
+# Editor & OS temporary artifacts
+.DS_Store
+Thumbs.db
+*~
+*.swp
+*.swo
+.idea/
+.vscode/

@@ -1,7 +1,7 @@
 use std::net::SocketAddr;
 
 use anyhow::Result;
-use bt_wg_bridge::{ClientConfig, ServerConfig, run_client, run_server};
+use bt_wg_bridge::{ClientConfig, DEFAULT_MAX_CONNS, ServerConfig, run_client, run_server};
 use clap::{Parser, Subcommand, ValueEnum};
 use tokio_util::sync::CancellationToken;
 use tracing::info;
@@ -28,20 +28,23 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Run on home: accept local WireGuard UDP packets and tunnel them over SOCKS5 TCP to the hub.
+    /// Run on home: accept local WireGuard UDP packets and tunnel them over SOCKS5 TCP to the WireGuard hub.
     Client {
         /// Local UDP address pointed to by wg0 Endpoint= (default 127.0.0.1:51820).
         #[arg(long, default_value = "127.0.0.1:51820")]
         listen_udp: SocketAddr,
-        /// Remote server TCP address (as seen from the SOCKS5 exit, e.g. 127.0.0.1:51821 on legacy-hub).
+        /// Remote server TCP address (as seen from the SOCKS5 exit, e.g. 127.0.0.1:51821 on the hub).
         #[arg(long, default_value = "127.0.0.1:51821")]
         remote: String,
         /// Optional SOCKS5 proxy (e.g. 127.0.0.1:1080). Omit for direct TCP.
         #[arg(long)]
         socks5: Option<SocketAddr>,
+        /// Optional pre-shared authentication secret (enables WGB2 mutual HMAC-SHA256 handshake).
+        #[arg(long, env = "BT_WG_BRIDGE_TOKEN")]
+        token: Option<String>,
     },
 
-    /// Run on legacy-hub hub: accept framed TCP tunnels on loopback and forward datagrams to local wg0 UDP.
+    /// Run on the WireGuard hub: accept framed TCP tunnels and forward datagrams to local wg0 UDP.
     Server {
         /// Loopback TCP address for incoming framed sessions (default 127.0.0.1:51821).
         #[arg(long, default_value = "127.0.0.1:51821")]
@@ -49,6 +52,12 @@ enum Command {
         /// Local WireGuard ListenPort UDP target (default 127.0.0.1:51820).
         #[arg(long, default_value = "127.0.0.1:51820")]
         wg_udp: SocketAddr,
+        /// Maximum concurrent TCP bridge connections (default 16).
+        #[arg(long, default_value_t = DEFAULT_MAX_CONNS)]
+        max_conns: usize,
+        /// Optional pre-shared authentication secret (requires WGB2 mutual HMAC-SHA256 handshake).
+        #[arg(long, env = "BT_WG_BRIDGE_TOKEN")]
+        token: Option<String>,
     },
 }
 
@@ -71,7 +80,28 @@ fn init_logging(format: LogFormat) {
     }
 }
 
-#[tokio::main]
+async fn wait_for_shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+}
+
+#[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     init_logging(cli.log_format);
@@ -79,7 +109,7 @@ async fn main() -> Result<()> {
     let cancel = CancellationToken::new();
     let sig_cancel = cancel.clone();
     tokio::spawn(async move {
-        let _ = tokio::signal::ctrl_c().await;
+        wait_for_shutdown_signal().await;
         info!("shutdown signal received");
         sig_cancel.cancel();
     });
@@ -89,19 +119,35 @@ async fn main() -> Result<()> {
             listen_udp,
             remote,
             socks5,
+            token,
         } => {
             run_client(
                 ClientConfig {
                     listen_udp,
                     remote,
                     socks5,
+                    token: token.filter(|s| !s.is_empty()),
                 },
                 cancel,
             )
             .await
         }
-        Command::Server { listen_tcp, wg_udp } => {
-            run_server(ServerConfig { listen_tcp, wg_udp }, cancel).await
+        Command::Server {
+            listen_tcp,
+            wg_udp,
+            max_conns,
+            token,
+        } => {
+            run_server(
+                ServerConfig {
+                    listen_tcp,
+                    wg_udp,
+                    max_conns: max_conns.max(1),
+                    token: token.filter(|s| !s.is_empty()),
+                },
+                cancel,
+            )
+            .await
         }
     }
 }

@@ -1,5 +1,12 @@
 #!/sbin/openrc-run
 # bt-windowd — Fixed-slot NVMe BitTorrent window worker (static musl Rust).
+#
+# Configure overrides in /etc/conf.d/bt-windowd (see bt-windowd.confd.example):
+#   - Set BT_LISTEN to this node's wg0 overlay IP (e.g. "10.99.0.2:65225"),
+#     NEVER "0.0.0.0:65225" over plaintext public WAN.
+#   - Set BT_WINDOWD_TOKEN to require Bearer authentication on all API calls.
+#   - Omit BT_TORRENT unless pre-seeding a specific file; bt-windowd reloads
+#     ${BT_STATE_DIR}/active.torrent automatically or waits for POST /torrent.
 description="bt-windowd NVMe slot-cache BitTorrent worker"
 
 command="/usr/local/bin/bt-windowd"
@@ -8,13 +15,22 @@ command_args="--listen ${BT_LISTEN:-127.0.0.1:65225} \
     --slots ${BT_SLOTS:-16} \
     --cache-dir ${BT_CACHE_DIR:-/srv/bt} \
     --state-dir ${BT_STATE_DIR:-/var/lib/bt-windowd} \
-    --torrent ${BT_TORRENT:-/var/lib/bt-windowd/payload.torrent} \
     --peer-limit ${BT_PEER_LIMIT:-160} \
     --connect-timeout-sec ${BT_CONNECT_TIMEOUT:-3} \
     --max-upload-mib ${BT_MAX_UPLOAD_MIB:-5} \
     --worker-threads ${BT_WORKER_THREADS:-1} \
-    --token "${BT_WINDOWD_TOKEN:-${BT_TOKEN:-}}" \
-    --log-format json"
+    --log-format ${BT_LOG_FORMAT:-json}"
+
+if [ -n "${BT_TORRENT:-}" ]; then
+    command_args="${command_args} --torrent ${BT_TORRENT}"
+fi
+if [ -n "${BT_EXTRA_ARGS:-}" ]; then
+    command_args="${command_args} ${BT_EXTRA_ARGS}"
+fi
+if [ -n "${BT_USER:-}" ]; then
+    command_user="${BT_USER}"
+fi
+
 command_background="yes"
 pidfile="/run/bt-windowd.pid"
 output_log="/var/log/bt-windowd.log"
@@ -24,12 +40,31 @@ respawn_delay="${respawn_delay:-5}"
 
 depend() {
     need net
+    after wg-quick.wg0 wg-quick
 }
 
 start_pre() {
-    checkpath --directory --mode 0755 "${BT_CACHE_DIR:-/srv/bt}"
-    checkpath --directory --mode 0755 "${BT_STATE_DIR:-/var/lib/bt-windowd}"
-    checkpath --file --mode 0644 "$output_log"
+    # Pass Bearer secret via environment (bt-windowd clap env="BT_WINDOWD_TOKEN")
+    # rather than command_args so unset defaults never break argument parsing and
+    # configured secrets never appear in /proc/<pid>/cmdline (ps aux).
+    _bt_tok="${BT_WINDOWD_TOKEN:-${BT_TOKEN:-}}"
+    if [ -n "${_bt_tok}" ]; then
+        export BT_WINDOWD_TOKEN="${_bt_tok}"
+    else
+        unset BT_WINDOWD_TOKEN
+    fi
+    unset _bt_tok
+
+    if [ -n "${BT_USER:-}" ]; then
+        checkpath --directory --mode 0750 --owner "${BT_USER}" "${BT_CACHE_DIR:-/srv/bt}"
+        checkpath --directory --mode 0750 --owner "${BT_USER}" "${BT_STATE_DIR:-/var/lib/bt-windowd}"
+        checkpath --file --mode 0640 --owner "${BT_USER}" "$output_log"
+    else
+        checkpath --directory --mode 0755 "${BT_CACHE_DIR:-/srv/bt}"
+        checkpath --directory --mode 0755 "${BT_STATE_DIR:-/var/lib/bt-windowd}"
+        checkpath --file --mode 0640 "$output_log"
+    fi
+
     # Prevent Alpine's tiny default nf_conntrack_max (7680) from dropping BT/SSH connections.
     sysctl -qw net.netfilter.nf_conntrack_max=65536 2>/dev/null || true
     sysctl -qw net.netfilter.nf_conntrack_tcp_timeout_established=7200 2>/dev/null || true
