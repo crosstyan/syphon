@@ -1,0 +1,45 @@
+[package]
+name = "bt-broker"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+arc-swap.workspace = true
+axum.workspace = true
+bt-common.workspace = true
+bytes.workspace = true
+clap.workspace = true
+dashmap.workspace = true
+ed25519-dalek = { version = "2.2", default-features = false, features = ["alloc", "std", "pkcs8"] }
+futures.workspace = true
+hex.workspace = true
+hkdf = "0.12"
+hmac = "0.12"
+http.workspace = true
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server", "client"] }
+hyper-util = { version = "0.1", features = ["tokio", "http1", "server", "service"] }
+parking_lot.workspace = true
+pkcs8 = { version = "0.10", default-features = false, features = ["alloc", "std"] }
+rand.workspace = true
+reqwest = { workspace = true, features = ["json", "socks", "stream", "rustls-no-provider"] }
+rustls.workspace = true
+rustls-pki-types = "1"
+rustls-rustcrypto.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle = { version = "2.6", default-features = false }
+tokio.workspace = true
+tokio-rustls = { version = "0.26", default-features = false, features = ["tls12"] }
+tokio-socks.workspace = true
+tokio-stream.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+sha1.workspace = true
+tempfile.workspace = true

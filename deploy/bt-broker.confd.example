@@ -1,0 +1,39 @@
+# /etc/conf.d/bt-broker (Alpine OpenRC) or /etc/default/bt-broker (Debian systemd)
+# Permissions: chmod 0600 /etc/conf.d/bt-broker
+#
+# Shared zero-CA mTLS secret ("Erlang cookie") across hub, agents, proxy-tcp, and bt-haul.
+# Zero .crt/.key files are needed on disk; secrets are exported via env (never exposed in `ps aux`).
+BT_CLUSTER_COOKIE="replace-with-32-byte-random-hex-cookie"
+
+# Optional Bearer token used when forwarding to local/direct bt-windowd instances
+# (defaults to BT_CLUSTER_COOKIE if omitted).
+#BT_WINDOWD_TOKEN="replace-with-windowd-bearer-token"
+
+# Keep 1 worker thread on 419-456 MiB Alpine boxes (`hub-1`, `worker-1`, `worker-2`, `worker-3`).
+BT_BROKER_WORKERS="1"
+BT_BROKER_LOG_FORMAT="json"
+
+# ==============================================================================
+# Example A: Reverse Outbound Uplink Agent (Alpine workers: worker-1, worker-2, worker-3)
+# Keep bt-windowd bound strictly to 127.0.0.1:65225 (zero public :65225 exposure!).
+# ==============================================================================
+BT_BROKER_MODE="agent"
+BT_BROKER_HUB="198.51.100.10:65226"
+BT_BROKER_NAME="worker-2"
+BT_BROKER_LOCAL="http://127.0.0.1:65225"
+# Optional: allow authenticated `ssh -o ProxyCommand='bt-broker proxy-tcp --hub ... --node worker-2 --target ssh'`
+#BT_BROKER_TCP_ALLOW="--tcp-allow ssh=127.0.0.1:22"
+
+# ==============================================================================
+# Example B: Cluster Hub on `hub-1` (Alpine OpenRC) or `worker-4` (Debian systemd)
+# Supervises local loopback bt-windowd + any direct peers + dynamic agent uplinks.
+# ==============================================================================
+#BT_BROKER_MODE="hub"
+#BT_BROKER_LISTEN="0.0.0.0:65226"
+#BT_BROKER_PEERS="--peer hub-1=http://127.0.0.1:65225"
+#BT_BROKER_TCP_ALLOW="--tcp-allow hub:ssh=127.0.0.1:22"
+
+# For Debian systemd (`/etc/default/bt-broker`, e.g. `worker-4`):
+#BT_BROKER_ARGS="hub --listen 0.0.0.0:65226 --peer worker-4=http://127.0.0.1:65225"
+# Or if `worker-4` connects as an agent uplink to `hub-1`:
+#BT_BROKER_ARGS="agent --hub 198.51.100.10:65226 --name worker-4 --local http://127.0.0.1:65225 --tcp-allow ssh=127.0.0.1:2222"
