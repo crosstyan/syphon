@@ -150,6 +150,14 @@ impl From<Id20> for TorrentIdOrHash {
     }
 }
 
+impl core::str::FromStr for TorrentIdOrHash {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        Self::parse(value)
+    }
+}
+
 impl<'a> TryFrom<&'a str> for TorrentIdOrHash {
     type Error = anyhow::Error;
 

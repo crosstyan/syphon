@@ -1964,7 +1964,6 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "urlencoding",
- "uuid",
  "walkdir",
 ]
 
@@ -2039,7 +2038,6 @@ dependencies = [
  "chrono",
  "dashmap",
  "futures",
- "indexmap 2.14.2",
  "leaky-bucket",
  "librqbit-bencode",
  "librqbit-buffers",
@@ -2100,7 +2098,6 @@ name = "librqbit-peer-protocol"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "bitvec",
  "byteorder",
  "bytes",
  "criterion",
@@ -2130,7 +2127,6 @@ dependencies = [
  "anyhow",
  "async-stream",
  "backon",
- "byteorder",
  "futures",
  "itertools 0.15.0",
  "librqbit-bencode",
@@ -3695,7 +3691,6 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tokio-socks",
- "tokio-stream",
  "tokio-util",
  "tracing",
  "tracing-subscriber",
@@ -3716,7 +3711,6 @@ dependencies = [
  "rustls-pki-types",
  "rustls-rustcrypto",
  "serde",
- "serde_json",
  "sha1",
  "sha2",
 ]
@@ -4214,17 +4208,6 @@ name = "utf_types"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
-
-[[package]]
-name = "uuid"
-version = "1.29.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3c14b15dffa2f4bd712103e857140aa04a4f2ff6e955c77d7eb8e53ee02a3b64"
-dependencies = [
- "getrandom 0.4.3",
- "js-sys",
- "wasm-bindgen",
-]
 
 [[package]]
 name = "valuable"

@@ -871,12 +871,15 @@ impl TorrentStateLive {
                 });
         }
         if freed_bytes > 0 {
-            let _ = self
-                .stats
-                .have_bytes
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-                    Some(cur.saturating_sub(freed_bytes))
-                });
+            let mut cur = self.stats.have_bytes.load(Ordering::Relaxed);
+            while let Err(actual) = self.stats.have_bytes.compare_exchange_weak(
+                cur,
+                cur.saturating_sub(freed_bytes),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                cur = actual;
+            }
         }
         Ok(evicted)
     }

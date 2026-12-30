@@ -44,3 +44,4 @@ Standard BitTorrent engines assume monotonic piece accumulation (`0% -> 100%`) b
 - **Files**: `crates/sha1w/{Cargo.toml,src/lib.rs}`, `crates/librqbit/Cargo.toml`, `crates/librqbit_core/Cargo.toml`
 - **Changes**:
   - Replaced C/assembly-backed TLS and hashing bindings (`openssl-sys`, `ring`, `aws-lc-sys`) with pure-Rust `sha1` / `sha2` (`sha1-rustcrypto`) and `rustls` + `rustls-rustcrypto`, enabling single-command static-PIE cross-compilation to `x86_64-unknown-linux-musl` without a C cross-toolchain.
+  - Updated `librqbit` (`api.rs`, `torrent_state/stats.rs`, `torrent_state/live/mod.rs`) and workspace `Cargo.toml` manifests for warning-free Rust 1.101+ Clippy and Cargo dependency lint compliance.

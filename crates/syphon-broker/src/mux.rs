@@ -933,12 +933,21 @@ where
                         continue;
                     };
                     let len = frame.payload.len();
-                    let ok_window = st
-                        .recv_allowance
-                        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                            cur.checked_sub(len)
-                        })
-                        .is_ok();
+                    let mut cur = st.recv_allowance.load(Ordering::Acquire);
+                    let ok_window = loop {
+                        let Some(next) = cur.checked_sub(len) else {
+                            break false;
+                        };
+                        match st.recv_allowance.compare_exchange_weak(
+                            cur,
+                            next,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        ) {
+                            Ok(_) => break true,
+                            Err(actual) => cur = actual,
+                        }
+                    };
                     if !ok_window {
                         reader_inner.streams.remove(&frame.stream_id);
                         let _ = st

@@ -141,39 +141,6 @@ impl TorrentStats {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn sample(state: TorrentStatsState) -> TorrentStats {
-        TorrentStats {
-            state,
-            file_progress: vec![],
-            error: None,
-            progress_bytes: 10,
-            uploaded_bytes: 0,
-            total_bytes: 100,
-            finished: false,
-            live: None,
-        }
-    }
-
-    #[test]
-    fn state_flattens_to_string_with_optional_paused() {
-        let init =
-            serde_json::to_value(sample(TorrentStatsState::Initializing { paused: true })).unwrap();
-        assert_eq!(init["state"], "initializing");
-        assert_eq!(init["initializing_paused"], true);
-
-        let live = serde_json::to_value(sample(TorrentStatsState::Live)).unwrap();
-        assert_eq!(live["state"], "live");
-        assert!(
-            live.get("initializing_paused").is_none(),
-            "initializing_paused must be absent for live"
-        );
-    }
-}
-
 fn format_seconds_to_time(seconds: u64, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
     let hours = seconds / 3600;
     let minutes = (seconds % 3600) / 60;
@@ -269,5 +236,38 @@ impl Serialize for Speed {
             human_readable: self.to_string(),
         }
         .serialize(serializer)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(state: TorrentStatsState) -> TorrentStats {
+        TorrentStats {
+            state,
+            file_progress: vec![],
+            error: None,
+            progress_bytes: 10,
+            uploaded_bytes: 0,
+            total_bytes: 100,
+            finished: false,
+            live: None,
+        }
+    }
+
+    #[test]
+    fn state_flattens_to_string_with_optional_paused() {
+        let init =
+            serde_json::to_value(sample(TorrentStatsState::Initializing { paused: true })).unwrap();
+        assert_eq!(init["state"], "initializing");
+        assert_eq!(init["initializing_paused"], true);
+
+        let live = serde_json::to_value(sample(TorrentStatsState::Live)).unwrap();
+        assert_eq!(live["state"], "live");
+        assert!(
+            live.get("initializing_paused").is_none(),
+            "initializing_paused must be absent for live"
+        );
     }
 }
