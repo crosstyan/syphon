@@ -1,0 +1,87 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HealthResponse {
+    pub ok: bool,
+    pub loaded: bool,
+    pub infohash: Option<String>,
+    pub num_pieces: u32,
+    pub piece_length: u64,
+    pub total_size: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StatusResponse {
+    pub loaded: bool,
+    pub infohash: Option<String>,
+    pub slots_total: usize,
+    pub slots_free: usize,
+    pub slots_downloading: usize,
+    pub slots_ready: usize,
+    #[serde(default)]
+    pub slots_seeding: usize,
+    pub lease_queued: usize,
+    pub ready_pieces: Vec<u32>,
+    pub active_peers: usize,
+    pub connecting_peers: usize,
+    pub queued_peers: usize,
+    pub seen_peers: usize,
+    pub down_bps: u64,
+    pub up_bps: u64,
+    pub fetched_bytes: u64,
+    pub uploaded_bytes: u64,
+    #[serde(default)]
+    pub lifetime_fetched_bytes: u64,
+    #[serde(default)]
+    pub lifetime_uploaded_bytes: u64,
+    pub rss_bytes: u64,
+    pub disk_free_bytes: u64,
+    pub uptime_sec: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LeaseRequest {
+    #[serde(default)]
+    pub add: Vec<u32>,
+    #[serde(default)]
+    pub cancel: Vec<u32>,
+    #[serde(default)]
+    pub seed_only: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LeaseResponse {
+    pub leased_total: usize,
+    pub slots_free: usize,
+    pub slots_downloading: usize,
+    pub slots_ready: usize,
+    #[serde(default)]
+    pub slots_seeding: usize,
+    pub lease_queued: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AckRequest {
+    #[serde(default)]
+    pub pieces: Vec<u32>,
+    #[serde(default)]
+    pub purge: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AckResponse {
+    pub acked: usize,
+    pub deferred: usize,
+    pub slots_free: usize,
+    pub slots_downloading: usize,
+    pub slots_ready: usize,
+    #[serde(default)]
+    pub slots_seeding: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PurgeResponse {
+    pub purged: usize,
+    pub slots_free: usize,
+    pub slots_seeding: usize,
+}

@@ -1,0 +1,22 @@
+#!/sbin/openrc-run
+# bt-wg-bridge — Loopback TCP-to-UDP WireGuard bridge server on legacy-hub hub.
+description="bt-wg-bridge WireGuard TCP-to-UDP bridge server"
+
+command="/usr/local/bin/bt-wg-bridge"
+command_args="--log-format compact server \
+    --listen-tcp ${BT_WG_LISTEN_TCP:-127.0.0.1:51821} \
+    --wg-udp ${BT_WG_TARGET_UDP:-127.0.0.1:51820}"
+command_background="yes"
+pidfile="/run/bt-wg-bridge.pid"
+output_log="/var/log/bt-wg-bridge.log"
+error_log="/var/log/bt-wg-bridge.log"
+supervisor="supervise-daemon"
+respawn_delay="${respawn_delay:-2}"
+
+depend() {
+    need net
+}
+
+start_pre() {
+    checkpath --file --mode 0644 "$output_log"
+}

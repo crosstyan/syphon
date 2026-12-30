@@ -1,0 +1,36 @@
+#!/sbin/openrc-run
+# bt-windowd — Fixed-slot NVMe BitTorrent window worker (static musl Rust).
+description="bt-windowd NVMe slot-cache BitTorrent worker"
+
+command="/usr/local/bin/bt-windowd"
+command_args="--listen ${BT_LISTEN:-127.0.0.1:65225} \
+    --bt-port ${BT_PORT:-6891} \
+    --slots ${BT_SLOTS:-16} \
+    --cache-dir ${BT_CACHE_DIR:-/srv/bt} \
+    --state-dir ${BT_STATE_DIR:-/var/lib/bt-windowd} \
+    --torrent ${BT_TORRENT:-/var/lib/bt-windowd/payload.torrent} \
+    --peer-limit ${BT_PEER_LIMIT:-160} \
+    --connect-timeout-sec ${BT_CONNECT_TIMEOUT:-3} \
+    --max-upload-mib ${BT_MAX_UPLOAD_MIB:-5} \
+    --worker-threads ${BT_WORKER_THREADS:-1} \
+    --token "${BT_WINDOWD_TOKEN:-${BT_TOKEN:-}}" \
+    --log-format json"
+command_background="yes"
+pidfile="/run/bt-windowd.pid"
+output_log="/var/log/bt-windowd.log"
+error_log="/var/log/bt-windowd.log"
+supervisor="supervise-daemon"
+respawn_delay="${respawn_delay:-5}"
+
+depend() {
+    need net
+}
+
+start_pre() {
+    checkpath --directory --mode 0755 "${BT_CACHE_DIR:-/srv/bt}"
+    checkpath --directory --mode 0755 "${BT_STATE_DIR:-/var/lib/bt-windowd}"
+    checkpath --file --mode 0644 "$output_log"
+    # Prevent Alpine's tiny default nf_conntrack_max (7680) from dropping BT/SSH connections.
+    sysctl -qw net.netfilter.nf_conntrack_max=65536 2>/dev/null || true
+    sysctl -qw net.netfilter.nf_conntrack_tcp_timeout_established=7200 2>/dev/null || true
+}

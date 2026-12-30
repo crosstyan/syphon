@@ -1,0 +1,13 @@
+[Unit]
+Description=bt-wg-bridge client: tunnel home wg0 UDP over socks-proxy SOCKS5 (:1080) to legacy-hub hub
+After=network-online.target proxy.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/bt-wg-bridge client --listen-udp 127.0.0.1:51820 --socks5 127.0.0.1:1080 --remote 127.0.0.1:51821
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

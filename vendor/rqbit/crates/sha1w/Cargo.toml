@@ -1,0 +1,16 @@
+[package]
+name = "librqbit-sha1-wrapper"
+version.workspace = true
+edition = "2024"
+description = "Pure-Rust SHA-1 / SHA-256 wrapper for librqbit (zero-C musl compatible)."
+license = "Apache-2.0"
+
+[features]
+default = ["sha1-rustcrypto"]
+sha1-rustcrypto = []
+sha1-crypto-hash = []
+sha1-ring = []
+
+[dependencies]
+sha1.workspace = true
+sha2.workspace = true
