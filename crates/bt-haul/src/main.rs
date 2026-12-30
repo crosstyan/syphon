@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -45,10 +46,10 @@ enum Command {
         state: Option<PathBuf>,
         #[arg(long)]
         qb_url: Option<String>,
-        #[arg(long, default_value = "admin")]
+        #[arg(long, env = "BT_QB_USER", default_value = "admin")]
         qb_user: String,
-        #[arg(long, default_value = "changeme-example")]
-        qb_pass: String,
+        #[arg(long, env = "BT_QB_PASS", hide_env_values = true)]
+        qb_pass: Option<String>,
     },
 
     /// Query live status of one or more remote bt-windowd boxes (and optional unified home + fleet ratio ledger).
@@ -57,7 +58,7 @@ enum Command {
         boxes: Vec<String>,
         #[arg(long, default_value = "socks5h://127.0.0.1:1080")]
         proxy: String,
-        #[arg(long, env = "BT_WINDOWD_TOKEN")]
+        #[arg(long, env = "BT_WINDOWD_TOKEN", hide_env_values = true)]
         token: Option<String>,
         /// Optional .torrent file (used to compute effective ratio vs full torrent size).
         #[arg(long)]
@@ -65,10 +66,10 @@ enum Command {
         /// Optional home qB WebUI URL to include home upload/download in the combined ratio ledger.
         #[arg(long)]
         qb_url: Option<String>,
-        #[arg(long, default_value = "admin")]
+        #[arg(long, env = "BT_QB_USER", default_value = "admin")]
         qb_user: String,
-        #[arg(long, default_value = "changeme-example")]
-        qb_pass: String,
+        #[arg(long, env = "BT_QB_PASS", hide_env_values = true)]
+        qb_pass: Option<String>,
     },
 
     /// Assign disjoint swarm-seeding piece windows across bt-windowd boxes (0 relay data bytes), or --purge seeding slots.
@@ -79,7 +80,7 @@ enum Command {
         boxes: Vec<String>,
         #[arg(long, default_value = "socks5h://127.0.0.1:1080")]
         proxy: String,
-        #[arg(long, env = "BT_WINDOWD_TOKEN")]
+        #[arg(long, env = "BT_WINDOWD_TOKEN", hide_env_values = true)]
         token: Option<String>,
         /// Pieces to lease per box (defaults to slot_pct% of each box's slots_total).
         #[arg(long)]
@@ -90,7 +91,7 @@ enum Command {
         /// Shuffle piece assignment instead of contiguous disjoint shards.
         #[arg(long, default_value_t = false)]
         shuffle: bool,
-        /// Evict and hole-punch all seeding slots on the specified boxes instead of assigning leases.
+        /// Cancel active leases and evict/hole-punch all seeding slots on the specified boxes.
         #[arg(long, default_value_t = false)]
         purge: bool,
     },
@@ -111,7 +112,7 @@ enum Command {
         /// Default SOCKS5/HTTP proxy (pass "none" or "direct" for direct connections).
         #[arg(long, default_value = "socks5h://127.0.0.1:1080")]
         proxy: String,
-        #[arg(long, env = "BT_WINDOWD_TOKEN")]
+        #[arg(long, env = "BT_WINDOWD_TOKEN", hide_env_values = true)]
         token: Option<String>,
         /// Target active leased pieces per box (capped by box slots_total).
         #[arg(long, default_value_t = 224)]
@@ -137,16 +138,22 @@ enum Command {
         /// Optional home qBittorrent WebUI URL (e.g. http://127.0.0.1:8080).
         #[arg(long)]
         qb_url: Option<String>,
-        #[arg(long, default_value = "admin")]
+        #[arg(long, env = "BT_QB_USER", default_value = "admin")]
         qb_user: String,
-        #[arg(long, default_value = "changeme-example")]
-        qb_pass: String,
-        /// Pause the torrent in home qB during haul to free chain capacity & avoid write races.
-        #[arg(long, default_value_t = false)]
+        #[arg(long, env = "BT_QB_PASS", hide_env_values = true)]
+        qb_pass: Option<String>,
+        /// Pause the torrent in home qB during haul (default behavior when --qb-url is set; kept for backward compatibility).
+        #[arg(long, default_value_t = false, conflicts_with = "no_pause_home_qb")]
         pause_home_qb: bool,
+        /// Opt out of automatically pausing home qB during haul when --qb-url is set.
+        #[arg(long, default_value_t = false)]
+        no_pause_home_qb: bool,
         /// When 100% of pieces are verified, pause home qB and run force recheck.
         #[arg(long, default_value_t = false)]
         finalize_qb: bool,
+        /// After 100% completion and verified final qB recheck (implies --finalize-qb), start/resume seeding in home qB.
+        #[arg(long, default_value_t = false)]
+        resume_qb: bool,
     },
 
     /// Verify a range of local pieces on disk against the .torrent SHA-1 hashes.
@@ -163,7 +170,8 @@ enum Command {
 }
 
 fn init_logging(format: LogFormat) {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("bt_haul=info"));
+    let filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("bt_haul=info"));
     match format {
         LogFormat::Compact => {
             tracing_subscriber::fmt()
@@ -220,7 +228,17 @@ async fn async_main() -> Result<()> {
             qb_url,
             qb_user,
             qb_pass,
-        } => cmd_inspect(torrent, resume, state, qb_url, qb_user, qb_pass).await,
+        } => {
+            cmd_inspect(
+                torrent,
+                resume,
+                state,
+                qb_url,
+                qb_user,
+                qb_pass.unwrap_or_default(),
+            )
+            .await
+        }
 
         Command::Status {
             boxes,
@@ -230,7 +248,18 @@ async fn async_main() -> Result<()> {
             qb_url,
             qb_user,
             qb_pass,
-        } => cmd_status(boxes, proxy, token, torrent, qb_url, qb_user, qb_pass).await,
+        } => {
+            cmd_status(
+                boxes,
+                proxy,
+                token,
+                torrent,
+                qb_url,
+                qb_user,
+                qb_pass.unwrap_or_default(),
+            )
+            .await
+        }
 
         Command::Seed {
             torrent,
@@ -241,7 +270,19 @@ async fn async_main() -> Result<()> {
             slot_pct,
             shuffle,
             purge,
-        } => cmd_seed(torrent, boxes, proxy, token, slots_per_box, slot_pct, shuffle, purge).await,
+        } => {
+            cmd_seed(
+                torrent,
+                boxes,
+                proxy,
+                token,
+                slots_per_box,
+                slot_pct,
+                shuffle,
+                purge,
+            )
+            .await
+        }
 
         Command::Run {
             torrent,
@@ -262,8 +303,11 @@ async fn async_main() -> Result<()> {
             qb_user,
             qb_pass,
             pause_home_qb,
+            no_pause_home_qb,
             finalize_qb,
+            resume_qb,
         } => {
+            let effective_pause_home_qb = pause_home_qb || !no_pause_home_qb;
             cmd_run(
                 torrent,
                 resume,
@@ -280,9 +324,10 @@ async fn async_main() -> Result<()> {
                 create_missing && !no_create_missing,
                 qb_url,
                 qb_user,
-                qb_pass,
-                pause_home_qb,
+                qb_pass.unwrap_or_default(),
+                effective_pause_home_qb,
                 finalize_qb,
+                resume_qb,
             )
             .await
         }
@@ -396,17 +441,32 @@ async fn cmd_status(
         None
     };
 
+    let mut clients = Vec::with_capacity(boxes.len());
+    for raw in boxes {
+        let spec = BoxEndpointSpec::parse(&raw, Some(&proxy), token.as_deref())?;
+        let client = BoxClient::new(&spec)?;
+        clients.push((spec.name, client));
+    }
+
+    let results = futures::future::join_all(
+        clients
+            .into_iter()
+            .map(|(name, client)| async move { (name, client.status().await) }),
+    )
+    .await;
+
     let mut detected_hash = meta.as_ref().map(|m| m.infohash_hex.clone());
     let mut fleet_ul_total = 0u64;
     let mut fleet_dl_total = 0u64;
     let mut fleet_seeding_slots = 0usize;
     let mut fleet_ready_slots = 0usize;
-    let mut piece_len = meta.as_ref().map(|m| m.piece_length).unwrap_or(16 * 1024 * 1024);
+    let mut piece_len = meta
+        .as_ref()
+        .map(|m| m.piece_length)
+        .unwrap_or(16 * 1024 * 1024);
 
-    for raw in boxes {
-        let spec = BoxEndpointSpec::parse(&raw, Some(&proxy), token.as_deref())?;
-        let client = BoxClient::new(&spec)?;
-        match client.status().await {
+    for (name, res) in results {
+        match res {
             Ok(st) => {
                 if detected_hash.is_none() {
                     detected_hash = st.infohash.clone();
@@ -419,7 +479,7 @@ async fn cmd_status(
                 fleet_ready_slots += st.slots_ready;
                 println!(
                     "{:<12} loaded={:<5} slots={}/{}/{}/{} (free/dl/rdy/seed) q={} peers={} dl={:.2} MiB/s ul={:.2} MiB/s up={:.2} GiB (life {:.2}) rss={:.1} MiB free={:.2} GiB",
-                    spec.name,
+                    name,
                     st.loaded,
                     st.slots_free,
                     st.slots_downloading,
@@ -436,14 +496,16 @@ async fn cmd_status(
                 );
             }
             Err(e) => {
-                println!("{:<12} ERROR: {e:#}", spec.name);
+                println!("{:<12} ERROR: {e:#}", name);
             }
         }
     }
 
     if let Some(url) = qb_url {
         let Some(hash) = detected_hash else {
-            warn!("--qb-url provided but no infohash detected; pass --torrent to print combined ratio ledger");
+            warn!(
+                "--qb-url provided but no infohash detected; pass --torrent to print combined ratio ledger"
+            );
             return Ok(());
         };
         let qb = QbClient::new(url, qb_user, qb_pass)?;
@@ -522,12 +584,34 @@ async fn cmd_seed(
     }
 
     if purge {
+        let known_pieces = TorrentMeta::from_file(&torrent)
+            .ok()
+            .map(|m| m.num_pieces());
+
         for client in clients {
+            // Cancel any active Downloading/Ready/queued leases first so orphaned non-Seeding slots
+            // are evicted and hole-punched before calling POST /purge on Seeding slots.
+            let mut cancelled_active = 0usize;
+            if let Ok(st) = client.status().await
+                && st.loaded
+                && (st.slots_downloading + st.slots_ready + st.lease_queued > 0)
+            {
+                let total_p = match known_pieces {
+                    Some(n) => n,
+                    None => client.health().await.map(|h| h.num_pieces).unwrap_or(0),
+                };
+                if total_p > 0 {
+                    cancelled_active = st.slots_downloading + st.slots_ready;
+                    let all_pids: Vec<u32> = (0..total_p).collect();
+                    let _ = client.lease(Vec::new(), all_pids).await?;
+                }
+            }
             let resp = client.purge().await?;
             println!(
-                "{:<12} purged={} slots_free={} slots_seeding={}",
+                "{:<12} purged={} cancelled_active={} slots_free={} slots_seeding={}",
                 client.name(),
                 resp.purged,
+                cancelled_active,
                 resp.slots_free,
                 resp.slots_seeding
             );
@@ -538,6 +622,9 @@ async fn cmd_seed(
     let torrent_bytes = std::fs::read(&torrent)
         .with_context(|| format!("failed to read torrent {}", torrent.display()))?;
     let meta = TorrentMeta::from_bytes(&torrent_bytes)?;
+    if meta.num_pieces() == 0 {
+        bail!("torrent {} has 0 pieces", torrent.display());
+    }
     let prepared = preflight_boxes(clients, &meta.infohash_hex, &torrent_bytes).await?;
 
     let mut all_pieces: Vec<u32> = (0..meta.num_pieces()).collect();
@@ -551,17 +638,37 @@ async fn cmd_seed(
     let mut cursor = 0usize;
     let total_pieces = all_pieces.len();
     for p in prepared {
-        let default_count = ((p.initial_status.slots_total * pct) / 100).max(1);
+        let Some(st) = p.initial_status else {
+            warn!(
+                box_id = %p.client.name(),
+                error = ?p.startup_error,
+                "skipping unreachable box during seed window assignment"
+            );
+            continue;
+        };
+        let default_count = ((st.slots_total * pct) / 100).max(1);
         let count = slots_per_box
             .unwrap_or(default_count)
-            .min(p.initial_status.slots_total)
+            .min(st.slots_total)
             .min(total_pieces);
         let mut slice = Vec::with_capacity(count);
         for _ in 0..count {
             slice.push(all_pieces[cursor % total_pieces]);
             cursor += 1;
         }
-        let resp = p.client.lease_seed(slice).await?;
+
+        // Cancel any orphaned Downloading/Ready/queued pieces outside `slice` so new seed leases
+        // never get trapped in `lease_queued` behind stale slots.
+        let cancel = if st.slots_downloading + st.slots_ready + st.lease_queued > 0 {
+            let keep: HashSet<u32> = slice.iter().copied().collect();
+            (0..meta.num_pieces())
+                .filter(|pid| !keep.contains(pid))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let resp = p.client.lease_seed_replace(slice, cancel).await?;
         println!(
             "{:<12} assigned_seed_pieces={} ({:.2} GiB) slots={}/{}/{}/{} (free/dl/rdy/seed)",
             p.client.name(),
@@ -596,7 +703,12 @@ async fn cmd_run(
     qb_pass: String,
     pause_home_qb: bool,
     finalize_qb: bool,
+    resume_qb: bool,
 ) -> Result<()> {
+    if (finalize_qb || resume_qb) && qb_url.is_none() {
+        bail!("--finalize-qb and --resume-qb require --qb-url");
+    }
+
     let torrent_bytes = std::fs::read(&torrent)
         .with_context(|| format!("failed to read torrent {}", torrent.display()))?;
     let meta = Arc::new(TorrentMeta::from_bytes(&torrent_bytes)?);
@@ -609,7 +721,7 @@ async fn cmd_run(
     };
 
     let journal = StateJournal::load_or_create(state, &meta.infohash_hex)?;
-    let writer = Arc::new(DiskWriter::new(meta.clone(), dest, create_missing));
+    let writer = Arc::new(DiskWriter::new(meta.clone(), dest.clone(), create_missing));
 
     let mut clients = Vec::with_capacity(boxes.len());
     for raw in boxes {
@@ -617,10 +729,14 @@ async fn cmd_run(
         clients.push(BoxClient::new(&spec)?);
     }
 
-    // Read-only qB login & piece-state merge first; never pause home qB until boxes pass preflight.
+    // Read-only qB login, .!qB split-file safety check, & piece-state merge first;
+    // never pause home qB until boxes pass preflight.
     let qb = if let Some(url) = qb_url {
         let client = QbClient::new(url, qb_user, qb_pass)?;
         client.login().await?;
+        client
+            .ensure_no_incomplete_qb_paths(&meta.infohash_hex, &meta, &dest)
+            .await?;
         match client.piece_states(&meta.infohash_hex).await {
             Ok(states) => {
                 let mut live_added = 0usize;
@@ -643,6 +759,7 @@ async fn cmd_run(
         .all(|p| have[p as usize] || journal.verified_pieces().contains(&p));
 
     let summary = if already_complete {
+        writer.materialize_empty_files()?;
         info!(
             "all {} pieces already verified; skipping box preflight and haul",
             meta.num_pieces()
@@ -658,25 +775,32 @@ async fn cmd_run(
     } else {
         let prepared = preflight_boxes(clients, &meta.infohash_hex, &torrent_bytes).await?;
 
-        if pause_home_qb
-            && let Some(ref client) = qb
-        {
-            info!("all boxes preflighted; pausing home qB torrent during haul");
-            client.stop_torrent(&meta.infohash_hex).await?;
-            match client.piece_states(&meta.infohash_hex).await {
-                Ok(states) => {
-                    let mut post_pause_added = 0usize;
-                    for (i, &st) in states.iter().enumerate().take(n) {
-                        if st == 2 && !have[i] {
-                            have[i] = true;
-                            post_pause_added += 1;
+        if let Some(ref client) = qb {
+            if pause_home_qb {
+                info!("boxes preflighted; pausing home qB torrent during haul");
+                client.stop_torrent(&meta.infohash_hex).await?;
+                match client.piece_states(&meta.infohash_hex).await {
+                    Ok(states) => {
+                        let mut post_pause_added = 0usize;
+                        for (i, &st) in states.iter().enumerate().take(n) {
+                            if st == 2 && !have[i] {
+                                have[i] = true;
+                                post_pause_added += 1;
+                            }
+                        }
+                        if post_pause_added > 0 {
+                            info!(
+                                post_pause_added,
+                                "merged home qB pieces completed during preflight"
+                            );
                         }
                     }
-                    if post_pause_added > 0 {
-                        info!(post_pause_added, "merged home qB pieces completed during preflight");
-                    }
+                    Err(e) => warn!(error = %e, "could not re-read qB pieceStates after pause"),
                 }
-                Err(e) => warn!(error = %e, "could not re-read qB pieceStates after pause"),
+            } else {
+                warn!(
+                    "--no-pause-home-qb active: home qB remains running and may self-peer over metered relay or write concurrently"
+                );
             }
         }
 
@@ -711,23 +835,35 @@ async fn cmd_run(
         .await?
     };
 
-    if summary.remaining_missing == 0 && finalize_qb {
+    if summary.remaining_missing == 0 && (finalize_qb || resume_qb) {
         let Some(qb_client) = qb else {
-            bail!("--finalize-qb requires --qb-url");
+            bail!("--finalize-qb and --resume-qb require --qb-url");
         };
         let final_info = qb_client.finalize_recheck(&meta.infohash_hex).await?;
         info!(
             state = %final_info.state,
             progress = final_info.progress,
             amount_left = final_info.amount_left,
-            "home qB final recheck complete"
+            "home qB final recheck verified 100% complete"
         );
+        if resume_qb {
+            qb_client.start_torrent(&meta.infohash_hex).await?;
+            info!(
+                infohash = %meta.infohash_hex,
+                "resumed completed torrent in home qB for seeding"
+            );
+        }
     }
 
     Ok(())
 }
 
-fn cmd_verify_local(torrent: PathBuf, dest: PathBuf, start: u32, count: Option<u32>) -> Result<()> {
+fn cmd_verify_local(
+    torrent: PathBuf,
+    dest: PathBuf,
+    start: u32,
+    count: Option<u32>,
+) -> Result<()> {
     let meta = Arc::new(TorrentMeta::from_file(&torrent)?);
     let total = meta.num_pieces();
     let end = count
@@ -745,4 +881,80 @@ fn cmd_verify_local(torrent: PathBuf, dest: PathBuf, start: u32, count: Option<u
     }
     println!("Verified range [{start}, {end}): ok={ok} missing/mismatch={missing}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory;
+
+    use super::*;
+
+    #[test]
+    fn cli_schema_validates_and_does_not_leak_default_qb_password() {
+        Cli::command().debug_assert();
+        let mut cmd = Cli::command();
+
+        for sub_name in ["inspect", "status", "run"] {
+            let sub = cmd
+                .find_subcommand_mut(sub_name)
+                .unwrap_or_else(|| panic!("missing subcommand {sub_name}"));
+            let help = sub.render_long_help().to_string();
+            assert!(
+                !help.contains("changeme-example"),
+                "subcommand {sub_name} leaked hardcoded password in --help:\n{help}"
+            );
+        }
+    }
+
+    #[test]
+    fn run_defaults_to_pausing_home_qb_unless_no_pause_flag_set() {
+        let cli_default = Cli::try_parse_from([
+            "bt-haul",
+            "run",
+            "--torrent",
+            "a.torrent",
+            "--dest",
+            "/tmp/out",
+            "--box",
+            "b1=http://127.0.0.1:65225@none",
+            "--qb-url",
+            "http://127.0.0.1:8080",
+        ])
+        .unwrap();
+        match cli_default.cmd {
+            Command::Run {
+                pause_home_qb,
+                no_pause_home_qb,
+                ..
+            } => {
+                assert!(pause_home_qb || !no_pause_home_qb);
+            }
+            _ => panic!("expected Run"),
+        }
+
+        let cli_opt_out = Cli::try_parse_from([
+            "bt-haul",
+            "run",
+            "--torrent",
+            "a.torrent",
+            "--dest",
+            "/tmp/out",
+            "--box",
+            "b1=http://127.0.0.1:65225@none",
+            "--qb-url",
+            "http://127.0.0.1:8080",
+            "--no-pause-home-qb",
+        ])
+        .unwrap();
+        match cli_opt_out.cmd {
+            Command::Run {
+                pause_home_qb,
+                no_pause_home_qb,
+                ..
+            } => {
+                assert!(!pause_home_qb && no_pause_home_qb);
+            }
+            _ => panic!("expected Run"),
+        }
+    }
 }
