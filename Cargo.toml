@@ -1,18 +1,19 @@
+# syphon — distributed sliding-window BitTorrent seedbox engine and piece hauler
 [workspace]
 resolver = "2"
 default-members = [
-    "crates/bt-common",
-    "crates/bt-windowd",
-    "crates/bt-haul",
-    "crates/bt-wg-bridge",
-    "crates/bt-broker",
+    "crates/syphon-common",
+    "crates/syphon-windowd",
+    "crates/syphon-haul",
+    "crates/syphon-wg-bridge",
+    "crates/syphon-broker",
 ]
 members = [
-    "crates/bt-common",
-    "crates/bt-windowd",
-    "crates/bt-haul",
-    "crates/bt-wg-bridge",
-    "crates/bt-broker",
+    "crates/syphon-common",
+    "crates/syphon-windowd",
+    "crates/syphon-haul",
+    "crates/syphon-wg-bridge",
+    "crates/syphon-broker",
     "vendor/rqbit/crates/bencode",
     "vendor/rqbit/crates/buffers",
     "vendor/rqbit/crates/clone_to_owned",
@@ -29,6 +30,8 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/crosstyan/syphon"
 
 [profile.release]
 panic = "abort"
@@ -38,8 +41,8 @@ strip = "symbols"
 
 [workspace.dependencies]
 # Project crates
-bt-common = { path = "crates/bt-common" }
-bt-broker = { path = "crates/bt-broker" }
+syphon-common = { path = "crates/syphon-common" }
+syphon-broker = { path = "crates/syphon-broker" }
 
 # Vendored rqbit crates
 librqbit = { path = "vendor/rqbit/crates/librqbit", default-features = false }

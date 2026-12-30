@@ -1,0 +1,65 @@
+#!/sbin/openrc-run
+# shellcheck disable=SC2034
+# syphon-broker — Cookie-mTLS cluster hub & reverse outbound agent forwarder (static musl Rust).
+description="syphon-broker cookie-mTLS cluster hub and syphon-windowd agent uplink"
+
+: "${SYPHON_BROKER_MODE:=agent}"
+: "${SYPHON_BROKER_LISTEN:=0.0.0.0:65226}"
+: "${SYPHON_BROKER_LOCAL:=http://127.0.0.1:65225}"
+: "${SYPHON_BROKER_WORKERS:=1}"
+: "${SYPHON_BROKER_LOG_FORMAT:=json}"
+: "${SYPHON_BROKER_USER:=root}"
+: "${SYPHON_BROKER_LOG:=/var/log/syphon-broker.log}"
+
+command="/usr/local/bin/syphon-broker"
+command_user="${SYPHON_BROKER_USER}"
+command_background="yes"
+pidfile="/run/${RC_SVCNAME}.pid"
+output_log="${SYPHON_BROKER_LOG}"
+error_log="${SYPHON_BROKER_LOG}"
+supervisor="supervise-daemon"
+respawn_delay="${respawn_delay:-2}"
+
+# Build subcommand arguments without passing secrets on the argv command line (ps aux safe).
+case "${SYPHON_BROKER_MODE}" in
+    hub)
+        command_args="--worker-threads ${SYPHON_BROKER_WORKERS} --log-format ${SYPHON_BROKER_LOG_FORMAT} hub --listen ${SYPHON_BROKER_LISTEN} ${SYPHON_BROKER_PEERS:-} ${SYPHON_BROKER_TCP_ALLOW:-} ${SYPHON_BROKER_EXTRA_ARGS:-}"
+        ;;
+    agent)
+        command_args="--worker-threads ${SYPHON_BROKER_WORKERS} --log-format ${SYPHON_BROKER_LOG_FORMAT} agent --hub ${SYPHON_BROKER_HUB:?SYPHON_BROKER_HUB must be set in /etc/conf.d/syphon-broker for agent mode} --name ${SYPHON_BROKER_NAME:-$(hostname)} --local ${SYPHON_BROKER_LOCAL} ${SYPHON_BROKER_TCP_ALLOW:-} ${SYPHON_BROKER_EXTRA_ARGS:-}"
+        ;;
+    *)
+        command_args="${SYPHON_BROKER_EXTRA_ARGS:-}"
+        ;;
+esac
+
+depend() {
+    need net
+    after syphon-windowd firewall nftables
+}
+
+start_pre() {
+    if [ "${SYPHON_BROKER_MODE}" != "hub" ] && [ "${SYPHON_BROKER_MODE}" != "agent" ] && [ -z "${SYPHON_BROKER_EXTRA_ARGS:-}" ]; then
+        eerror "Unsupported SYPHON_BROKER_MODE='${SYPHON_BROKER_MODE}' (expected 'hub' or 'agent')"
+        return 1
+    fi
+
+    if [ -n "${SYPHON_COOKIE:-}" ]; then
+        export SYPHON_COOKIE
+    fi
+    if [ -n "${SYPHON_TOKEN:-}" ]; then
+        export SYPHON_TOKEN
+    fi
+
+    if [ -z "${SYPHON_COOKIE:-}" ] && [ -z "${SYPHON_TOKEN:-}" ]; then
+        case " ${SYPHON_BROKER_EXTRA_ARGS:-} " in
+            *" --insecure-http "*) ;;
+            *)
+                eerror "SYPHON_COOKIE (or SYPHON_TOKEN) must be set in /etc/conf.d/${RC_SVCNAME}"
+                return 1
+                ;;
+        esac
+    fi
+
+    checkpath --file --mode 0640 --owner "${SYPHON_BROKER_USER}" "${output_log}"
+}

@@ -369,7 +369,7 @@ is_command__73_v0() {
 }
 
 # Generate Unified WireGuard (wg0, 10.99.0.0/24) keypairs, per-link PresharedKeys,
-# and node configs for the unified-wg fleet:
+# and node configs for an example fleet using RFC 5737 documentation IPs by default:
 # hub-1 (.2), worker-1 (.3), worker-2 (.4), worker-3 (.5), worker-4 (.6), and home (.10).
 # 
 # Compile to zero-bashism POSIX sh with:
@@ -378,12 +378,12 @@ is_command__73_v0() {
 # Environment overrides:
 # OUT_DIR=./deploy/wg-out       Output directory (gitignored, chmod 0700)
 # WG_PORT=51820                 WireGuard UDP listen port
-# HUB_NODE=hub-1               Primary WG hub (hub-1 | worker-4 | worker-1 | worker-2 | worker-3)
-# RELAY_VIA_HUB1=""           Optional space/comma-separated spokes relayed via hub-1
+# HUB_NODE=hub-1                Primary WG hub (hub-1 | worker-1 | worker-2 | worker-3 | worker-4)
+# RELAY_VIA_HUB1=""             Optional space/comma-separated spokes relayed via hub-1
 # when HUB_NODE != hub-1 (e.g. "worker-1 worker-2")
 # VM_MTU=1420                   MTU on VM-to-VM UDP WireGuard interfaces
 # HOME_MTU=1320                 MTU on home wg0 (1320 + 32 WG + 2 frame = 1354 B fits 1 TCP MSS)
-# HOME_VIA_BRIDGE=1             1: home peers via local bt-wg-bridge (127.0.0.1:WG_PORT);
+# HOME_VIA_BRIDGE=1             1: home peers via local syphon-wg-bridge (127.0.0.1:WG_PORT);
 # 0: home peers directly to HUB_PUB_IP:WG_PORT
 # HUB1_PUB_IP=198.51.100.10
 # WORKER1_PUB_IP=198.51.100.11
@@ -611,51 +611,45 @@ env_or__108_v0 "WORKER3_PUB_IP" "198.51.100.13"
 worker3_pub_ip_27="${ret_env_or__108_v0}"
 env_or__108_v0 "WORKER4_PUB_IP" "203.0.113.14"
 worker4_pub_ip_28="${ret_env_or__108_v0}"
-if [ "${hub_node_20}" = "legacy-hub" ]; then
-    die__109_v0 "HUB_NODE='legacy-hub' is decommissioned; choose one of: hub-1 worker-4 worker-1 worker-2 worker-3"
-fi
 __amber_array_init "vms_29" "hub-1" "worker-1" "worker-2" "worker-3" "worker-4"
 : "${vms_29-}"
 array_contains__2_v0 "vms_29" "${hub_node_20}"
-ret_array_contains__2_v0__132_12="${ret_array_contains__2_v0}"
-if [ "$(( ! ret_array_contains__2_v0__132_12 ))" -ne 0 ]; then
-    die__109_v0 "invalid HUB_NODE='${hub_node_20}' (allowed VM hubs: hub-1 worker-4 worker-1 worker-2 worker-3)"
+ret_array_contains__2_v0__128_12="${ret_array_contains__2_v0}"
+if [ "$(( ! ret_array_contains__2_v0__128_12 ))" -ne 0 ]; then
+    die__109_v0 "invalid HUB_NODE='${hub_node_20}' (allowed VM hubs: hub-1 worker-1 worker-2 worker-3 worker-4)"
 fi
 # Parse optional RELAY_VIA_HUB1 spokes (only active when HUB_NODE != "hub-1").
 env_or__108_v0 "RELAY_VIA_HUB1" ""
-ret_env_or__108_v0__137_31="${ret_env_or__108_v0}"
-replace__13_v0 "${ret_env_or__108_v0__137_31}" "," " "
+ret_env_or__108_v0__133_31="${ret_env_or__108_v0}"
+replace__13_v0 "${ret_env_or__108_v0__133_31}" "," " "
 raw_relay_56="${ret_replace__13_v0}"
 __amber_array_init "relayed_spokes_57"
 split_words__19_v0 "${raw_relay_56}"
-__amber_array_copy "ret_split_words__19_v0__139_16" "ret_split_words__19_v0"
-: "${ret_split_words__19_v0__139_16-}"
+__amber_array_copy "ret_split_words__19_v0__135_16" "ret_split_words__19_v0"
+: "${ret_split_words__19_v0__135_16-}"
 __ak_12=0
 : "${__ak_12-}"
-eval "__ak_12=\${ret_split_words__19_v0__139_16:-0}"
+eval "__ak_12=\${ret_split_words__19_v0__135_16:-0}"
 __k_12=0
 : "${__k_12-}"
 tok_69=""
 while [ "${__k_12}" -lt "${__ak_12}" ]; do
-    eval "tok_69=\${ret_split_words__19_v0__139_16__${__k_12}_e-}"
+    eval "tok_69=\${ret_split_words__19_v0__135_16__${__k_12}_e-}"
     __k_12=$(( __k_12 + 1 ))
     if { [ "${tok_69}" = "" ] || [ "${tok_69}" = "none" ]; }; then
         continue
     fi
-    if [ "${tok_69}" = "legacy-hub" ]; then
-        die__109_v0 "RELAY_VIA_HUB1 target 'legacy-hub' is decommissioned"
-    fi
     array_contains__2_v0 "vms_29" "${tok_69}"
-    ret_array_contains__2_v0__146_16="${ret_array_contains__2_v0}"
-    if [ "$(( ! ret_array_contains__2_v0__146_16 ))" -ne 0 ]; then
+    ret_array_contains__2_v0__139_16="${ret_array_contains__2_v0}"
+    if [ "$(( ! ret_array_contains__2_v0__139_16 ))" -ne 0 ]; then
         die__109_v0 "invalid RELAY_VIA_HUB1 target '${tok_69}'"
     fi
     if { [ "${tok_69}" = "hub-1" ] || [ "${tok_69}" = "${hub_node_20}" ]; }; then
         die__109_v0 "RELAY_VIA_HUB1 target '${tok_69}' cannot be 'hub-1' or HUB_NODE ('${hub_node_20}')"
     fi
     array_contains__2_v0 "relayed_spokes_57" "${tok_69}"
-    ret_array_contains__2_v0__152_12="${ret_array_contains__2_v0}"
-    if [ "${ret_array_contains__2_v0__152_12}" != 0 ]; then
+    ret_array_contains__2_v0__145_12="${ret_array_contains__2_v0}"
+    if [ "${ret_array_contains__2_v0__145_12}" != 0 ]; then
         die__109_v0 "duplicate RELAY_VIA_HUB1 target '${tok_69}'"
     fi
     if [ "${hub_node_20}" != "hub-1" ]; then
@@ -725,18 +719,18 @@ vm_pub_ip__111_v0 "${hub_node_20}" "${hub1_pub_ip_24}" "${worker1_pub_ip_25}" "$
 hub_pub_ip_119="${ret_vm_pub_ip__111_v0}"
 read_priv__113_v0 "${keys_dir_73}" "${hub_node_20}"
 __status=$?
-ret_read_priv__113_v0__190_22="${ret_read_priv__113_v0}"
+ret_read_priv__113_v0__183_22="${ret_read_priv__113_v0}"
 if [ "${__status}" != 0 ]; then
     exit "${__status}"
 fi
-hub_priv_133="${ret_read_priv__113_v0__190_22}"
+hub_priv_133="${ret_read_priv__113_v0__183_22}"
 read_pub__114_v0 "${keys_dir_73}" "${hub_node_20}"
 __status=$?
-ret_read_pub__114_v0__191_21="${ret_read_pub__114_v0}"
+ret_read_pub__114_v0__184_21="${ret_read_pub__114_v0}"
 if [ "${__status}" != 0 ]; then
     exit "${__status}"
 fi
-hub_pub_138="${ret_read_pub__114_v0__191_21}"
+hub_pub_138="${ret_read_pub__114_v0__184_21}"
 forward_postup_139="sysctl -qw net.ipv4.ip_forward=1 net.ipv4.conf.all.send_redirects=0 net.ipv4.conf.%i.send_redirects=0"
 # Build dynamic nftables allowlist of direct peer public IPs on HUB_NODE.
 hub_peer_ips_140=""
@@ -749,7 +743,7 @@ vm_141=""
 while [ "${__k_19}" -lt "${__ak_19}" ]; do
     eval "vm_141=\${vms_29__${__k_19}_e-}"
     __k_19=$(( __k_19 + 1 ))
-    if { [ "${vm_141}" = "${hub_node_20}" ] || { array_contains__2_v0 "relayed_spokes_57" "${vm_141}"; ret_array_contains__2_v0__197_30="${ret_array_contains__2_v0}"; [ "${ret_array_contains__2_v0__197_30}" != 0 ]; }; }; then
+    if { [ "${vm_141}" = "${hub_node_20}" ] || { array_contains__2_v0 "relayed_spokes_57" "${vm_141}"; ret_array_contains__2_v0__190_30="${ret_array_contains__2_v0}"; [ "${ret_array_contains__2_v0__190_30}" != 0 ]; }; }; then
         continue
     fi
     vm_pub_ip__111_v0 "${vm_141}" "${hub1_pub_ip_24}" "${worker1_pub_ip_25}" "${worker2_pub_ip_26}" "${worker3_pub_ip_27}" "${worker4_pub_ip_28}"
@@ -762,20 +756,20 @@ done
 # -----------------------------------------------------------------------
 read_pub__114_v0 "${keys_dir_73}" "home"
 __status=$?
-ret_read_pub__114_v0__214_22="${ret_read_pub__114_v0}"
+ret_read_pub__114_v0__207_22="${ret_read_pub__114_v0}"
 if [ "${__status}" != 0 ]; then
     exit "${__status}"
 fi
-home_pub_147="${ret_read_pub__114_v0__214_22}"
+home_pub_147="${ret_read_pub__114_v0__207_22}"
 ensure_psk__115_v0 "${keys_dir_73}" "${hub_node_20}" "home"
 __status=$?
-ret_ensure_psk__115_v0__215_26="${ret_ensure_psk__115_v0}"
+ret_ensure_psk__115_v0__208_26="${ret_ensure_psk__115_v0}"
 if [ "${__status}" != 0 ]; then
     exit "${__status}"
 fi
-psk_hub_home_158="${ret_ensure_psk__115_v0__215_26}"
+psk_hub_home_158="${ret_ensure_psk__115_v0__208_26}"
 if [ "${home_via_bridge_23}" = "1" ]; then
-    ternary_20="via local bt-wg-bridge server 127.0.0.1:51821 -> 127.0.0.1:${wg_port_19}"
+    ternary_20="via local syphon-wg-bridge server 127.0.0.1:51821 -> 127.0.0.1:${wg_port_19}"
 else
     ternary_20="direct UDP peer"
 fi
@@ -807,23 +801,23 @@ vm_161=""
 while [ "${__k_21}" -lt "${__ak_21}" ]; do
     eval "vm_161=\${vms_29__${__k_21}_e-}"
     __k_21=$(( __k_21 + 1 ))
-    if { [ "${vm_161}" = "${hub_node_20}" ] || { array_contains__2_v0 "relayed_spokes_57" "${vm_161}"; ret_array_contains__2_v0__240_30="${ret_array_contains__2_v0}"; [ "${ret_array_contains__2_v0__240_30}" != 0 ]; }; }; then
+    if { [ "${vm_161}" = "${hub_node_20}" ] || { array_contains__2_v0 "relayed_spokes_57" "${vm_161}"; ret_array_contains__2_v0__233_30="${ret_array_contains__2_v0}"; [ "${ret_array_contains__2_v0__233_30}" != 0 ]; }; }; then
         continue
     fi
     read_pub__114_v0 "${keys_dir_73}" "${vm_161}"
     __status=$?
-    ret_read_pub__114_v0__243_26="${ret_read_pub__114_v0}"
+    ret_read_pub__114_v0__236_26="${ret_read_pub__114_v0}"
     if [ "${__status}" != 0 ]; then
         exit "${__status}"
     fi
-    peer_pub_162="${ret_read_pub__114_v0__243_26}"
+    peer_pub_162="${ret_read_pub__114_v0__236_26}"
     ensure_psk__115_v0 "${keys_dir_73}" "${hub_node_20}" "${vm_161}"
     __status=$?
-    ret_ensure_psk__115_v0__244_26="${ret_ensure_psk__115_v0}"
+    ret_ensure_psk__115_v0__237_26="${ret_ensure_psk__115_v0}"
     if [ "${__status}" != 0 ]; then
         exit "${__status}"
     fi
-    peer_psk_163="${ret_ensure_psk__115_v0__244_26}"
+    peer_psk_163="${ret_ensure_psk__115_v0__237_26}"
     vm_wg_ip__110_v0 "${vm_161}"
     peer_wg_164="${ret_vm_wg_ip__110_v0}"
     vm_pub_ip__111_v0 "${vm_161}" "${hub1_pub_ip_24}" "${worker1_pub_ip_25}" "${worker2_pub_ip_26}" "${worker3_pub_ip_27}" "${worker4_pub_ip_28}"
@@ -868,11 +862,11 @@ fi
 # -----------------------------------------------------------------------
 read_pub__114_v0 "${keys_dir_73}" "hub-1"
 __status=$?
-ret_read_pub__114_v0__277_24="${ret_read_pub__114_v0}"
+ret_read_pub__114_v0__270_22="${ret_read_pub__114_v0}"
 if [ "${__status}" != 0 ]; then
     exit "${__status}"
 fi
-hub1_pub_174="${ret_read_pub__114_v0__277_24}"
+hub1_pub_174="${ret_read_pub__114_v0__270_22}"
 __ak_24=0
 : "${__ak_24-}"
 eval "__ak_24=\${vms_29:-0}"
@@ -889,11 +883,11 @@ while [ "${__k_24}" -lt "${__ak_24}" ]; do
     vm_wg_176="${ret_vm_wg_ip__110_v0}"
     read_priv__113_v0 "${keys_dir_73}" "${vm_175}"
     __status=$?
-    ret_read_priv__113_v0__283_25="${ret_read_priv__113_v0}"
+    ret_read_priv__113_v0__276_25="${ret_read_priv__113_v0}"
     if [ "${__status}" != 0 ]; then
         exit "${__status}"
     fi
-    vm_priv_177="${ret_read_priv__113_v0__283_25}"
+    vm_priv_177="${ret_read_priv__113_v0__276_25}"
     if { [ "${vm_175}" = "hub-1" ] && { __amber_array_copy "__length_25" "relayed_spokes_57"; __al_34=0; __amber_array_len __al_34 "__length_25"; [ "$(( __al_34 > 0 ))" -ne 0 ]; }; }; then
         relay_ips_178="${hub_pub_ip_119}"
         __ak_26=0
@@ -912,11 +906,11 @@ while [ "${__k_24}" -lt "${__ak_24}" ]; do
         done
         ensure_psk__115_v0 "${keys_dir_73}" "hub-1" "${hub_node_20}"
         __status=$?
-        ret_ensure_psk__115_v0__298_36="${ret_ensure_psk__115_v0}"
+        ret_ensure_psk__115_v0__291_34="${ret_ensure_psk__115_v0}"
         if [ "${__status}" != 0 ]; then
             exit "${__status}"
         fi
-        psk_hub1_hub_181="${ret_ensure_psk__115_v0__298_36}"
+        psk_hub1_hub_181="${ret_ensure_psk__115_v0__291_34}"
         zconf_182="# hub-1 (${vm_wg_176}/24, pub ${hub1_pub_ip_24}) — L3 sub-relay for RELAY_VIA_HUB1=\"${relay_summary_70}\"
 # Ensure nftables allows:
 #   chain input:   udp dport ${wg_port_19} ip saddr { ${relay_ips_178} } accept
@@ -947,18 +941,18 @@ PersistentKeepalive = 25"
             __k_27=$(( __k_27 + 1 ))
             read_pub__114_v0 "${keys_dir_73}" "${rsp_183}"
             __status=$?
-            ret_read_pub__114_v0__320_33="${ret_read_pub__114_v0}"
+            ret_read_pub__114_v0__313_33="${ret_read_pub__114_v0}"
             if [ "${__status}" != 0 ]; then
                 exit "${__status}"
             fi
-            rsp_pub_184="${ret_read_pub__114_v0__320_33}"
+            rsp_pub_184="${ret_read_pub__114_v0__313_33}"
             ensure_psk__115_v0 "${keys_dir_73}" "hub-1" "${rsp_183}"
             __status=$?
-            ret_ensure_psk__115_v0__321_33="${ret_ensure_psk__115_v0}"
+            ret_ensure_psk__115_v0__314_33="${ret_ensure_psk__115_v0}"
             if [ "${__status}" != 0 ]; then
                 exit "${__status}"
             fi
-            rsp_psk_185="${ret_ensure_psk__115_v0__321_33}"
+            rsp_psk_185="${ret_ensure_psk__115_v0__314_33}"
             vm_wg_ip__110_v0 "${rsp_183}"
             rsp_wg_186="${ret_vm_wg_ip__110_v0}"
             vm_pub_ip__111_v0 "${rsp_183}" "${hub1_pub_ip_24}" "${worker1_pub_ip_25}" "${worker2_pub_ip_26}" "${worker3_pub_ip_27}" "${worker4_pub_ip_28}"
@@ -1006,11 +1000,11 @@ AllowedIPs = ${rsp_wg_186}/32"
     upstream_ip_192="${ternary_30}"
     ensure_psk__115_v0 "${keys_dir_73}" "${vm_175}" "${upstream_name_190}"
     __status=$?
-    ret_ensure_psk__115_v0__350_30="${ret_ensure_psk__115_v0}"
+    ret_ensure_psk__115_v0__343_30="${ret_ensure_psk__115_v0}"
     if [ "${__status}" != 0 ]; then
         exit "${__status}"
     fi
-    upstream_psk_193="${ret_ensure_psk__115_v0__350_30}"
+    upstream_psk_193="${ret_ensure_psk__115_v0__343_30}"
     sconf_194="# ${vm_175} (${vm_wg_176}/24) -> peered with ${upstream_name_190} (${upstream_ip_192}:${wg_port_19})
 [Interface]
 Address = ${vm_wg_176}/24
@@ -1040,11 +1034,11 @@ done
 # -----------------------------------------------------------------------
 read_priv__113_v0 "${keys_dir_73}" "home"
 __status=$?
-ret_read_priv__113_v0__373_23="${ret_read_priv__113_v0}"
+ret_read_priv__113_v0__366_23="${ret_read_priv__113_v0}"
 if [ "${__status}" != 0 ]; then
     exit "${__status}"
 fi
-home_priv_196="${ret_read_priv__113_v0__373_23}"
+home_priv_196="${ret_read_priv__113_v0__366_23}"
 if [ "${home_via_bridge_23}" = "1" ]; then
     ternary_31="127.0.0.1:${wg_port_19}"
 else
@@ -1054,7 +1048,7 @@ default_home_ep_197="${ternary_31}"
 env_or__108_v0 "HOME_ENDPOINT" "${default_home_ep_197}"
 home_ep_198="${ret_env_or__108_v0}"
 home_conf_199="# home (10.99.0.10/24) -> ${home_ep_198} -> ${hub_node_20} hub (${hub_pub_ip_119})
-# AllowedIPs is strictly 10.99.0.0/24 so host default route, socks-proxy, and local namespaces remain untouched.
+# AllowedIPs is strictly 10.99.0.0/24 so host default routing and local namespaces remain untouched.
 # MTU = ${home_mtu_22} ensures framed WG packets (${home_mtu_22} + 32 WG + 2 frame) fit inside 1 outer TCP MSS.
 # PostUp installs a persistent metric-9999 blackhole route so 10.99.0.0/24 fails closed if wg0 drops
 # (remove manually with: ip route del blackhole 10.99.0.0/24 metric 9999).

@@ -1,0 +1,22 @@
+[package]
+name = "syphon-common"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Syphon shared HTTP/cluster wire contracts, zero-CA Ed25519 cookie-mTLS, and hardened .torrent/.fastresume parser"
+
+[dependencies]
+anyhow.workspace = true
+ed25519-dalek.workspace = true
+hex.workspace = true
+hkdf.workspace = true
+pkcs8.workspace = true
+rand.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+rustls-rustcrypto.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha1.workspace = true
+sha2.workspace = true

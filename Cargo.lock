@@ -373,147 +373,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "bt-broker"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "arc-swap",
- "axum",
- "bt-common",
- "bytes",
- "clap",
- "dashmap",
- "ed25519-dalek",
- "futures",
- "hex",
- "hkdf",
- "hmac",
- "http",
- "http-body-util",
- "hyper",
- "hyper-util",
- "parking_lot 0.12.5",
- "pkcs8",
- "rand 0.10.4",
- "reqwest",
- "rustls",
- "rustls-pki-types",
- "rustls-rustcrypto",
- "serde",
- "serde_json",
- "sha1",
- "sha2",
- "subtle",
- "tempfile",
- "tokio",
- "tokio-rustls",
- "tokio-socks",
- "tokio-stream",
- "tokio-util",
- "tracing",
- "tracing-subscriber",
- "url",
-]
-
-[[package]]
-name = "bt-common"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "ed25519-dalek",
- "hex",
- "hkdf",
- "pkcs8",
- "rand 0.10.4",
- "rustls",
- "rustls-pki-types",
- "rustls-rustcrypto",
- "serde",
- "serde_json",
- "sha1",
- "sha2",
-]
-
-[[package]]
-name = "bt-haul"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "axum",
- "bt-broker",
- "bt-common",
- "bt-windowd",
- "bytes",
- "clap",
- "futures",
- "hex",
- "librqbit",
- "parking_lot 0.12.5",
- "rand 0.10.4",
- "reqwest",
- "rustls",
- "rustls-rustcrypto",
- "serde",
- "serde_json",
- "sha1",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tokio-util",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "bt-wg-bridge"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "bytes",
- "clap",
- "socket2",
- "tokio",
- "tokio-socks",
- "tokio-util",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "bt-windowd"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "axum",
- "bt-common",
- "bytes",
- "clap",
- "futures",
- "hex",
- "http",
- "hyper",
- "hyper-util",
- "libc",
- "librqbit",
- "librqbit-core",
- "parking_lot 0.12.5",
- "rand 0.10.4",
- "reqwest",
- "rustls",
- "rustls-rustcrypto",
- "serde",
- "serde_json",
- "sha1",
- "tempfile",
- "tokio",
- "tokio-rustls",
- "tokio-stream",
- "tokio-util",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
 name = "bumpalo"
 version = "3.20.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3798,6 +3657,147 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "syphon-broker"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "arc-swap",
+ "axum",
+ "bytes",
+ "clap",
+ "dashmap",
+ "ed25519-dalek",
+ "futures",
+ "hex",
+ "hkdf",
+ "hmac",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "parking_lot 0.12.5",
+ "pkcs8",
+ "rand 0.10.4",
+ "reqwest",
+ "rustls",
+ "rustls-pki-types",
+ "rustls-rustcrypto",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2",
+ "subtle",
+ "syphon-common",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "tokio-socks",
+ "tokio-stream",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+]
+
+[[package]]
+name = "syphon-common"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "ed25519-dalek",
+ "hex",
+ "hkdf",
+ "pkcs8",
+ "rand 0.10.4",
+ "rustls",
+ "rustls-pki-types",
+ "rustls-rustcrypto",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2",
+]
+
+[[package]]
+name = "syphon-haul"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "bytes",
+ "clap",
+ "futures",
+ "hex",
+ "librqbit",
+ "parking_lot 0.12.5",
+ "rand 0.10.4",
+ "reqwest",
+ "rustls",
+ "rustls-rustcrypto",
+ "serde",
+ "serde_json",
+ "sha1",
+ "syphon-broker",
+ "syphon-common",
+ "syphon-windowd",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "syphon-wg-bridge"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "clap",
+ "socket2",
+ "tokio",
+ "tokio-socks",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "syphon-windowd"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "bytes",
+ "clap",
+ "futures",
+ "hex",
+ "http",
+ "hyper",
+ "hyper-util",
+ "libc",
+ "librqbit",
+ "librqbit-core",
+ "parking_lot 0.12.5",
+ "rand 0.10.4",
+ "reqwest",
+ "rustls",
+ "rustls-rustcrypto",
+ "serde",
+ "serde_json",
+ "sha1",
+ "syphon-common",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "tokio-stream",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

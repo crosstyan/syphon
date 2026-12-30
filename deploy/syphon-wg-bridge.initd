@@ -1,0 +1,40 @@
+#!/sbin/openrc-run
+# syphon-wg-bridge — Loopback TCP-to-UDP WireGuard bridge server on the active WG hub.
+# Configure overrides (including SYPHON_WG_BRIDGE_TOKEN) in /etc/conf.d/syphon-wg-bridge.
+description="syphon-wg-bridge WireGuard TCP-to-UDP bridge server"
+
+command="/usr/local/bin/syphon-wg-bridge"
+command_args="--log-format ${SYPHON_WG_LOG_FORMAT:-compact} server \
+    --listen-tcp ${SYPHON_WG_LISTEN_TCP:-127.0.0.1:51821} \
+    --wg-udp ${SYPHON_WG_TARGET_UDP:-127.0.0.1:51820} \
+    --max-conns ${SYPHON_WG_MAX_CONNS:-16}"
+
+if [ -n "${SYPHON_WG_USER:-}" ]; then
+    command_user="${SYPHON_WG_USER}"
+fi
+
+command_background="yes"
+pidfile="/run/syphon-wg-bridge.pid"
+output_log="/var/log/syphon-wg-bridge.log"
+error_log="/var/log/syphon-wg-bridge.log"
+supervisor="supervise-daemon"
+respawn_delay="${respawn_delay:-2}"
+
+depend() {
+    need net
+    after wg-quick.wg0 wg-quick
+}
+
+start_pre() {
+    if [ -n "${SYPHON_WG_BRIDGE_TOKEN:-}" ]; then
+        export SYPHON_WG_BRIDGE_TOKEN
+    else
+        unset SYPHON_WG_BRIDGE_TOKEN
+    fi
+
+    if [ -n "${SYPHON_WG_USER:-}" ]; then
+        checkpath --file --mode 0640 --owner "${SYPHON_WG_USER}" "$output_log"
+    else
+        checkpath --file --mode 0640 "$output_log"
+    fi
+}

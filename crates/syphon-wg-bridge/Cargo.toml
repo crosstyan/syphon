@@ -1,0 +1,18 @@
+[package]
+name = "syphon-wg-bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Syphon authenticated WireGuard outer-UDP-over-TCP/SOCKS5 bridge for kernel wg0 overlays"
+
+[dependencies]
+anyhow.workspace = true
+bytes.workspace = true
+clap.workspace = true
+socket2.workspace = true
+tokio.workspace = true
+tokio-socks.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

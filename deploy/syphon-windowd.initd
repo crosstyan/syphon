@@ -1,0 +1,84 @@
+#!/sbin/openrc-run
+# syphon-windowd — Fixed-slot NVMe BitTorrent window worker (static musl Rust).
+#
+# Configure overrides in /etc/conf.d/syphon-windowd (see syphon-windowd.confd.example):
+#   - Brokerless WAN mode: set SYPHON_TLS="yes", SYPHON_LISTEN="0.0.0.0:65225", and
+#     SYPHON_COOKIE (or SYPHON_TOKEN) for zero-CA Ed25519 cookie-mTLS.
+#   - Overlay / local agent mode: set SYPHON_LISTEN to 127.0.0.1:65225 (behind
+#     syphon-broker agent) or this node's wg0 IP ("10.99.0.x:65225"). NEVER bind
+#     0.0.0.0:65225 without SYPHON_TLS="yes".
+#   - Omit SYPHON_TORRENT unless pre-seeding a specific file; syphon-windowd reloads
+#     ${SYPHON_STATE_DIR}/active.torrent automatically or waits for POST /torrent.
+description="syphon-windowd NVMe slot-cache BitTorrent worker"
+
+command="/usr/local/bin/syphon-windowd"
+command_args="--listen ${SYPHON_LISTEN:-127.0.0.1:65225} \
+    --bt-port ${SYPHON_PORT:-6891} \
+    --slots ${SYPHON_SLOTS:-16} \
+    --cache-dir ${SYPHON_CACHE_DIR:-/srv/syphon} \
+    --state-dir ${SYPHON_STATE_DIR:-/var/lib/syphon-windowd} \
+    --peer-limit ${SYPHON_PEER_LIMIT:-160} \
+    --connect-timeout-sec ${SYPHON_CONNECT_TIMEOUT:-3} \
+    --max-upload-mib ${SYPHON_MAX_UPLOAD_MIB:-5} \
+    --worker-threads ${SYPHON_WORKER_THREADS:-1} \
+    --log-format ${SYPHON_LOG_FORMAT:-json}"
+
+case "${SYPHON_TLS:-${SYPHON_WINDOWD_TLS:-no}}" in
+    1|[Yy][Ee][Ss]|[Tt][Rr][Uu][Ee])
+        command_args="${command_args} --tls"
+        ;;
+esac
+if [ -n "${SYPHON_TORRENT:-}" ]; then
+    command_args="${command_args} --torrent ${SYPHON_TORRENT}"
+fi
+if [ -n "${SYPHON_EXTRA_ARGS:-}" ]; then
+    command_args="${command_args} ${SYPHON_EXTRA_ARGS}"
+fi
+if [ -n "${SYPHON_USER:-}" ]; then
+    command_user="${SYPHON_USER}"
+fi
+
+command_background="yes"
+pidfile="/run/syphon-windowd.pid"
+output_log="/var/log/syphon-windowd.log"
+error_log="/var/log/syphon-windowd.log"
+supervisor="supervise-daemon"
+respawn_delay="${respawn_delay:-5}"
+
+depend() {
+    need net
+    after wg-quick.wg0 wg-quick
+}
+
+start_pre() {
+    # Pass secrets strictly via environment so configured secrets never appear in ps aux.
+    _s_tok="${SYPHON_TOKEN:-${SYPHON_WINDOWD_TOKEN:-}}"
+    if [ -n "${_s_tok}" ]; then
+        export SYPHON_TOKEN="${_s_tok}"
+    else
+        unset SYPHON_TOKEN
+    fi
+    unset _s_tok
+
+    _s_cookie="${SYPHON_COOKIE:-${SYPHON_CLUSTER_COOKIE:-}}"
+    if [ -n "${_s_cookie}" ]; then
+        export SYPHON_COOKIE="${_s_cookie}"
+    else
+        unset SYPHON_COOKIE
+    fi
+    unset _s_cookie
+
+    if [ -n "${SYPHON_USER:-}" ]; then
+        checkpath --directory --mode 0750 --owner "${SYPHON_USER}" "${SYPHON_CACHE_DIR:-/srv/syphon}"
+        checkpath --directory --mode 0750 --owner "${SYPHON_USER}" "${SYPHON_STATE_DIR:-/var/lib/syphon-windowd}"
+        checkpath --file --mode 0640 --owner "${SYPHON_USER}" "$output_log"
+    else
+        checkpath --directory --mode 0755 "${SYPHON_CACHE_DIR:-/srv/syphon}"
+        checkpath --directory --mode 0755 "${SYPHON_STATE_DIR:-/var/lib/syphon-windowd}"
+        checkpath --file --mode 0640 "$output_log"
+    fi
+
+    # Prevent Alpine's tiny default nf_conntrack_max (7680) from dropping BT/SSH connections.
+    sysctl -qw net.netfilter.nf_conntrack_max=65536 2>/dev/null || true
+    sysctl -qw net.netfilter.nf_conntrack_tcp_timeout_established=7200 2>/dev/null || true
+}

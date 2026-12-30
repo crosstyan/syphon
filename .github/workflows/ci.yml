@@ -1,0 +1,45 @@
+name: syphon CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: Format, Clippy, Test, Musl & Shellcheck
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (stable + musl target)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: x86_64-unknown-linux-musl
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting (first-party crates)
+        run: cargo fmt -p syphon-common -p syphon-windowd -p syphon-haul -p syphon-broker -p syphon-wg-bridge -- --check
+
+      - name: Clippy lints (workspace all-targets)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run unit & integration tests (workspace)
+        run: cargo test --workspace --lib --bins --tests
+
+      - name: Check static-musl worker targets
+        run: cargo check -p syphon-windowd -p syphon-broker -p syphon-wg-bridge --target x86_64-unknown-linux-musl
+
+      - name: Validate POSIX shell syntax & ShellCheck on deploy scripts
+        run: |
+          for f in deploy/*.initd deploy/*.sh; do
+            sh -n "$f"
+          done
+          shellcheck -s sh deploy/*.sh

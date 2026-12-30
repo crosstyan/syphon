@@ -1,0 +1,39 @@
+# /etc/conf.d/syphon-broker (Alpine OpenRC) or /etc/default/syphon-broker (Debian/Ubuntu systemd)
+# Permissions: chmod 0600 /etc/conf.d/syphon-broker
+#
+# Shared zero-CA Ed25519 mTLS secret ("Erlang cookie") across hub, agents, proxy-tcp, and syphon-haul.
+# Zero .crt/.key files are needed on disk; secrets are exported via env (never exposed in `ps aux`).
+SYPHON_COOKIE="replace-with-32-byte-random-hex-cookie"
+
+# Optional Bearer token used when forwarding to local/direct syphon-windowd instances
+# (defaults to SYPHON_COOKIE if omitted).
+#SYPHON_TOKEN="replace-with-windowd-bearer-token"
+
+# Keep 1 worker thread on memory-constrained 400-512 MiB worker nodes.
+SYPHON_BROKER_WORKERS="1"
+SYPHON_BROKER_LOG_FORMAT="json"
+
+# ==============================================================================
+# Example A: Reverse Outbound Uplink Agent (inbound-restricted workers: worker-1, worker-2)
+# Keep syphon-windowd bound strictly to 127.0.0.1:65225 (zero public :65225 exposure).
+# ==============================================================================
+SYPHON_BROKER_MODE="agent"
+SYPHON_BROKER_HUB="198.51.100.10:65226"
+SYPHON_BROKER_NAME="worker-2"
+SYPHON_BROKER_LOCAL="http://127.0.0.1:65225"
+# Optional: allow authenticated `ssh -o ProxyCommand='syphon-broker proxy-tcp --hub ... --node worker-2 --target ssh'`
+#SYPHON_BROKER_TCP_ALLOW="--tcp-allow ssh=127.0.0.1:22"
+
+# ==============================================================================
+# Example B: Cluster Hub on `hub-1` (Alpine OpenRC or Debian/Ubuntu systemd)
+# Supervises local loopback syphon-windowd + any direct peers + dynamic agent uplinks.
+# ==============================================================================
+#SYPHON_BROKER_MODE="hub"
+#SYPHON_BROKER_LISTEN="0.0.0.0:65226"
+#SYPHON_BROKER_PEERS="--peer hub-1=http://127.0.0.1:65225 --peer worker-1=https://198.51.100.11:65225"
+#SYPHON_BROKER_TCP_ALLOW="--tcp-allow hub:ssh=127.0.0.1:22"
+
+# For Debian/Ubuntu systemd (`/etc/default/syphon-broker`):
+#SYPHON_BROKER_ARGS="hub --listen 0.0.0.0:65226 --peer hub-1=http://127.0.0.1:65225 --peer worker-1=https://198.51.100.11:65225"
+# Or if `worker-3` connects as an outbound agent uplink to `hub-1`:
+#SYPHON_BROKER_ARGS="agent --hub 198.51.100.10:65226 --name worker-3 --local http://127.0.0.1:65225 --tcp-allow ssh=127.0.0.1:22"

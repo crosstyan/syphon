@@ -1,0 +1,37 @@
+syphon
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+================================================================================
+Third-Party Vendored Software Attribution
+================================================================================
+
+vendor/rqbit (librqbit and workspace subcrates)
+  Upstream project: https://github.com/ikatson/rqbit
+  Copyright: Igor Katson <igor.katson@gmail.com> and rqbit contributors
+  License: Apache License, Version 2.0
+
+Pursuant to Section 4(b) of the Apache License, Version 2.0, the vendored
+`vendor/rqbit` crates carry modifications supporting fixed-slot sliding-window
+seedbox operation and pure-Rust static-PIE `musl` compilation across 7 areas
+(documented in detail in `vendor/rqbit/PATCHES.md`):
+
+  1. Live sliding-window piece selection & eviction (`ManagedTorrent::update_selected_pieces`
+     and `ManagedTorrent::evict_pieces` across `Live` and `Paused` states with
+     lock-order-safe `Peers` notifications).
+  2. In-flight peer block cancellation (`Message::Cancel` transmission when
+     deselecting or evicting pieces, incoming `Message::Cancel` upload-queue
+     pruning, and `request_slots_changed` `Notify` wakeups).
+  3. External slot-cache startup fast-path (`AddTorrentOptions` flags skipping
+     full-torrent startup checksum scans and pre-allocation for custom
+     `TorrentStorage` backends).
+  4. 100%-seeder peer retention across idle/empty selection windows so connected
+     seeders are not dropped between coordinator lease cycles.
+  5. Monotonic tracker byte accounting across piece evictions (`downloaded_bytes`
+     reported from monotonic `downloaded_and_checked_bytes` while `left_bytes`
+     reflects resident `progress_bytes`).
+  6. Anti-cheat / PeerBanHelper wire compatibility (unconditional `HAVE`
+     announcements for completed pieces and configurable client handshake /
+     Azureus-style peer-ID strings).
+  7. Pure-Rust zero-C `x86_64-unknown-linux-musl` static-PIE cryptography
+     (`sha1w` backed by RustCrypto `sha1`/`sha2` and `rustls-rustcrypto` TLS
+     provider with no C/OpenSSL/ring build dependencies).

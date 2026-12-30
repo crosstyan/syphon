@@ -1,0 +1,37 @@
+# Example OpenRC configuration for /etc/conf.d/syphon-windowd (chmod 0600)
+#
+# Mode A — Brokerless WAN cookie-mTLS (1 binary per worker, zero hub SPOF):
+#   SYPHON_TLS="yes"
+#   SYPHON_LISTEN="0.0.0.0:65225"
+#
+# Mode B — Loopback behind `syphon-broker agent` or WireGuard `wg0` overlay:
+#   SYPHON_TLS="no"
+#   SYPHON_LISTEN="127.0.0.1:65225"   # or "10.99.0.2:65225" on wg0
+#   (NEVER bind 0.0.0.0:65225 when SYPHON_TLS="no")
+SYPHON_TLS="yes"
+SYPHON_LISTEN="0.0.0.0:65225"
+
+# Public BitTorrent swarm TCP + DHT UDP port
+SYPHON_PORT="6891"
+
+# Fixed NVMe slot pool cap (disk cap = SYPHON_SLOTS * piece_length; verify writable cache dir first)
+SYPHON_SLOTS="192"
+SYPHON_CACHE_DIR="/srv/syphon"
+SYPHON_STATE_DIR="/var/lib/syphon-windowd"
+
+# Optional unprivileged service user[:group] (e.g. "syphon-windowd:syphon-windowd")
+# SYPHON_USER="syphon-windowd:syphon-windowd"
+
+# Shared secret for zero-CA cookie-mTLS (when SYPHON_TLS="yes") or HTTP Bearer auth
+# (generate with: openssl rand -hex 32)
+SYPHON_TOKEN="replace-with-openssl-rand-hex-32"
+# Optional separate cluster cookie override (defaults to SYPHON_TOKEN when omitted)
+# SYPHON_COOKIE="replace-with-openssl-rand-hex-32"
+
+# Optional initial .torrent path (omit to use POST /torrent + active.torrent auto-reload)
+# SYPHON_TORRENT="/var/lib/syphon-windowd/initial.torrent"
+
+SYPHON_PEER_LIMIT="160"
+SYPHON_CONNECT_TIMEOUT="3"
+SYPHON_MAX_UPLOAD_MIB="12"
+SYPHON_WORKER_THREADS="1"

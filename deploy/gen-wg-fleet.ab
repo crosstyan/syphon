@@ -1,5 +1,5 @@
 // Generate Unified WireGuard (wg0, 10.99.0.0/24) keypairs, per-link PresharedKeys,
-// and node configs for the unified-wg fleet:
+// and node configs for an example fleet using RFC 5737 documentation IPs by default:
 //   hub-1 (.2), worker-1 (.3), worker-2 (.4), worker-3 (.5), worker-4 (.6), and home (.10).
 //
 // Compile to zero-bashism POSIX sh with:
@@ -8,12 +8,12 @@
 // Environment overrides:
 //   OUT_DIR=./deploy/wg-out       Output directory (gitignored, chmod 0700)
 //   WG_PORT=51820                 WireGuard UDP listen port
-//   HUB_NODE=hub-1               Primary WG hub (hub-1 | worker-4 | worker-1 | worker-2 | worker-3)
-//   RELAY_VIA_HUB1=""           Optional space/comma-separated spokes relayed via hub-1
+//   HUB_NODE=hub-1                Primary WG hub (hub-1 | worker-1 | worker-2 | worker-3 | worker-4)
+//   RELAY_VIA_HUB1=""             Optional space/comma-separated spokes relayed via hub-1
 //                                 when HUB_NODE != hub-1 (e.g. "worker-1 worker-2")
 //   VM_MTU=1420                   MTU on VM-to-VM UDP WireGuard interfaces
 //   HOME_MTU=1320                 MTU on home wg0 (1320 + 32 WG + 2 frame = 1354 B fits 1 TCP MSS)
-//   HOME_VIA_BRIDGE=1             1: home peers via local bt-wg-bridge (127.0.0.1:WG_PORT);
+//   HOME_VIA_BRIDGE=1             1: home peers via local syphon-wg-bridge (127.0.0.1:WG_PORT);
 //                                 0: home peers directly to HUB_PUB_IP:WG_PORT
 //   HUB1_PUB_IP=198.51.100.10
 //   WORKER1_PUB_IP=198.51.100.11
@@ -124,13 +124,9 @@ main {
     const worker3_pub_ip = env_or("WORKER3_PUB_IP", "198.51.100.13")
     const worker4_pub_ip = env_or("WORKER4_PUB_IP", "203.0.113.14")
 
-    if hub_node == "legacy-hub" {
-        die("HUB_NODE='legacy-hub' is decommissioned; choose one of: hub-1 worker-4 worker-1 worker-2 worker-3")
-    }
-
     const vms = ["hub-1", "worker-1", "worker-2", "worker-3", "worker-4"]
     if not array_contains(vms, hub_node) {
-        die("invalid HUB_NODE='{hub_node}' (allowed VM hubs: hub-1 worker-4 worker-1 worker-2 worker-3)")
+        die("invalid HUB_NODE='{hub_node}' (allowed VM hubs: hub-1 worker-1 worker-2 worker-3 worker-4)")
     }
 
     // Parse optional RELAY_VIA_HUB1 spokes (only active when HUB_NODE != "hub-1").
@@ -139,9 +135,6 @@ main {
     for tok in split_words(raw_relay) {
         if tok == "" or tok == "none" {
             continue
-        }
-        if tok == "legacy-hub" {
-            die("RELAY_VIA_HUB1 target 'legacy-hub' is decommissioned")
         }
         if not array_contains(vms, tok) {
             die("invalid RELAY_VIA_HUB1 target '{tok}'")
@@ -214,7 +207,7 @@ main {
     const home_pub = read_pub(keys_dir, "home")?
     const psk_hub_home = ensure_psk(keys_dir, hub_node, "home")?
     const home_note = home_via_bridge == "1"
-        then "via local bt-wg-bridge server 127.0.0.1:51821 -> 127.0.0.1:{wg_port}"
+        then "via local syphon-wg-bridge server 127.0.0.1:51821 -> 127.0.0.1:{wg_port}"
         else "direct UDP peer"
 
     let hub_conf = "# {hub_node} hub ({hub_wg_ip}/24, pub {hub_pub_ip}) — HUB_NODE=\"{hub_node}\" RELAY_VIA_HUB1=\"{relay_summary}\"
@@ -377,7 +370,7 @@ PersistentKeepalive = 25"
     const home_ep = env_or("HOME_ENDPOINT", default_home_ep)
 
     const home_conf = "# home (10.99.0.10/24) -> {home_ep} -> {hub_node} hub ({hub_pub_ip})
-# AllowedIPs is strictly 10.99.0.0/24 so host default route, socks-proxy, and local namespaces remain untouched.
+# AllowedIPs is strictly 10.99.0.0/24 so host default routing and local namespaces remain untouched.
 # MTU = {home_mtu} ensures framed WG packets ({home_mtu} + 32 WG + 2 frame) fit inside 1 outer TCP MSS.
 # PostUp installs a persistent metric-9999 blackhole route so 10.99.0.0/24 fails closed if wg0 drops
 # (remove manually with: ip route del blackhole 10.99.0.0/24 metric 9999).

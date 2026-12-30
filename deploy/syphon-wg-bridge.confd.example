@@ -1,0 +1,11 @@
+# Example OpenRC configuration for /etc/conf.d/syphon-wg-bridge on the WireGuard hub (chmod 0600)
+
+SYPHON_WG_LISTEN_TCP="127.0.0.1:51821"
+SYPHON_WG_TARGET_UDP="127.0.0.1:51820"
+SYPHON_WG_MAX_CONNS="16"
+
+# Optional unprivileged user[:group]
+# SYPHON_WG_USER="nobody:nogroup"
+
+# Shared secret matching /etc/default/syphon-wg-bridge on home (enables WGB2 HMAC-SHA256 auth)
+SYPHON_WG_BRIDGE_TOKEN="replace-with-openssl-rand-hex-24"

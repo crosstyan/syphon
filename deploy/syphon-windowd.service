@@ -1,0 +1,44 @@
+[Unit]
+Description=syphon-windowd fixed-slot NVMe BitTorrent window worker
+After=network-online.target wg-quick@wg0.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/default/syphon-windowd
+ExecStartPre=/bin/sh -c 'mkdir -p "${SYPHON_CACHE_DIR:-/srv/syphon}" "${SYPHON_STATE_DIR:-/var/lib/syphon-windowd}"'
+ExecStart=/bin/sh -c '\
+    case "${SYPHON_WINDOWD_TLS:-${SYPHON_TLS:-true}}" in \
+        1|[Yy][Ee][Ss]|[Tt][Rr][Uu][Ee]) export SYPHON_WINDOWD_TLS=true ;; \
+        *) export SYPHON_WINDOWD_TLS=false ;; \
+    esac; \
+    set -- \
+        --listen "${SYPHON_LISTEN:-0.0.0.0:65225}" \
+        --bt-port "${SYPHON_PORT:-6891}" \
+        --slots "${SYPHON_SLOTS:-320}" \
+        --cache-dir "${SYPHON_CACHE_DIR:-/srv/syphon}" \
+        --state-dir "${SYPHON_STATE_DIR:-/var/lib/syphon-windowd}" \
+        --peer-limit "${SYPHON_PEER_LIMIT:-160}" \
+        --connect-timeout-sec "${SYPHON_CONNECT_TIMEOUT:-3}" \
+        --max-upload-mib "${SYPHON_MAX_UPLOAD_MIB:-12}" \
+        --worker-threads "${SYPHON_WORKER_THREADS:-1}" \
+        --log-format "${SYPHON_LOG_FORMAT:-json}"; \
+    if [ -n "${SYPHON_TORRENT:-}" ]; then set -- "$@" --torrent "${SYPHON_TORRENT}"; fi; \
+    exec /usr/local/bin/syphon-windowd "$@" ${SYPHON_EXTRA_ARGS:-}'
+Restart=always
+RestartSec=3
+LimitNOFILE=65536
+
+# Systemd sandboxing & privilege hardening (secrets stay in env, never on argv/ps)
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

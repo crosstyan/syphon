@@ -10,6 +10,8 @@
 # Runtime logs, NVMe slot caches & mutable daemon/haul state
 *.log
 *.slots
+syphon-haul-state.json
+syphon-haul-state*.json
 bt-haul-state.json
 bt-haul-state*.json
 accounting.json
@@ -18,6 +20,10 @@ active.torrent
 # Local environment & secret overrides (keep committed *.example templates)
 .env
 .env.*
+cluster.env
+*.local
+*.local.*
+RUNBOOK.local.md
 !.env.example
 !*.example
 

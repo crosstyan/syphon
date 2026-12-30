@@ -1,0 +1,29 @@
+# Example systemd environment file for /etc/default/syphon-windowd on Debian/Ubuntu (chmod 0600)
+#
+# Mode A — Brokerless WAN cookie-mTLS (default; 1 binary per worker, zero hub SPOF):
+SYPHON_WINDOWD_TLS=true
+SYPHON_LISTEN=0.0.0.0:65225
+
+# Mode B — Loopback behind `syphon-broker agent` or WireGuard `wg0` overlay:
+# SYPHON_WINDOWD_TLS=false
+# SYPHON_LISTEN=127.0.0.1:65225
+
+# Public BitTorrent swarm TCP + DHT UDP port
+SYPHON_PORT=6891
+
+# Fixed NVMe slot pool cap (disk cap = SYPHON_SLOTS * piece_length; e.g. 320 * 16 MiB = 5.0 GiB)
+SYPHON_SLOTS=320
+SYPHON_CACHE_DIR=/srv/syphon
+SYPHON_STATE_DIR=/var/lib/syphon-windowd
+
+# Shared secret for zero-CA Ed25519 cookie-mTLS (read from env; never leaked on argv / ps aux)
+# Generate with: openssl rand -hex 32
+SYPHON_TOKEN=replace-with-openssl-rand-hex-32
+# Optional separate cluster cookie override (defaults to SYPHON_TOKEN when omitted)
+# SYPHON_COOKIE=replace-with-openssl-rand-hex-32
+
+SYPHON_PEER_LIMIT=160
+SYPHON_CONNECT_TIMEOUT=3
+SYPHON_MAX_UPLOAD_MIB=12
+SYPHON_WORKER_THREADS=1
+SYPHON_LOG_FORMAT=json

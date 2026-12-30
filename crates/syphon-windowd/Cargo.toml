@@ -1,0 +1,39 @@
+[package]
+name = "syphon-windowd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Syphon fixed-slot sparse NVMe sliding-window BitTorrent seedbox worker daemon"
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+syphon-common.workspace = true
+bytes.workspace = true
+clap.workspace = true
+futures.workspace = true
+hex.workspace = true
+http.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+libc.workspace = true
+librqbit = { workspace = true, features = ["rust-tls"] }
+librqbit-core = { workspace = true, features = ["sha1-rustcrypto"] }
+parking_lot.workspace = true
+rand.workspace = true
+rustls.workspace = true
+rustls-rustcrypto.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tokio-stream.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+reqwest = { workspace = true, features = ["json", "rustls-no-provider"] }
+sha1.workspace = true
+tempfile.workspace = true

@@ -1,0 +1,24 @@
+[Unit]
+Description=syphon-broker cookie-mTLS cluster hub and syphon-windowd reverse uplink agent
+After=network-online.target syphon-windowd.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=SYPHON_BROKER_ARGS=hub --listen 0.0.0.0:65226
+EnvironmentFile=-/etc/default/syphon-broker
+ExecStart=/bin/sh -c 'exec /usr/local/bin/syphon-broker --worker-threads "${SYPHON_BROKER_WORKERS:-1}" --log-format "${SYPHON_BROKER_LOG_FORMAT:-json}" ${SYPHON_BROKER_ARGS}'
+Restart=always
+RestartSec=2
+LimitNOFILE=65536
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+
+[Install]
+WantedBy=multi-user.target

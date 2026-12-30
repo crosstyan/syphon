@@ -1,0 +1,3 @@
+# Example systemd environment file for /etc/default/syphon-wg-bridge on home (chmod 0600)
+# Shared secret matching SYPHON_WG_BRIDGE_TOKEN on the WireGuard hub (enables WGB2 HMAC-SHA256 auth)
+SYPHON_WG_BRIDGE_TOKEN=replace-with-openssl-rand-hex-24
