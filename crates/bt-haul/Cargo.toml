@@ -26,6 +26,7 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
+bt-broker.workspace = true
 bt-windowd = { path = "../bt-windowd" }
 librqbit = { workspace = true, features = ["rust-tls"] }
 tempfile.workspace = true

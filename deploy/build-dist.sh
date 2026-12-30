@@ -77,7 +77,7 @@ is_command__73_v0() {
     return 0
 }
 
-# Build all 4 release binaries (static musl workers + host glibc tools) into dist/.
+# Build all 6 release binaries (static musl workers + host glibc tools) into dist/.
 # Compile to zero-bashism POSIX sh with:
 # amber build --target posix --no-proc bshchk deploy/build-dist.ab deploy/build-dist.sh
 # env_or(name: Text, fallback: Text)
@@ -159,12 +159,12 @@ if [ "${__status}" != 0 ]; then
     exit "${__status}"
 fi
 echo "==> Building static musl binaries (${musl_target_22}) into ${target_dir_21}"
-cargo build --manifest-path "${repo_root_10}/Cargo.toml" --target-dir "${target_dir_21}" --release --target "${musl_target_22}" -p bt-windowd -p bt-wg-bridge && __status=0 || __status=$?
+cargo build --manifest-path "${repo_root_10}/Cargo.toml" --target-dir "${target_dir_21}" --release --target "${musl_target_22}" -p bt-windowd -p bt-wg-bridge -p bt-broker && __status=0 || __status=$?
 if [ "${__status}" != 0 ]; then
     die__109_v0 "musl release build failed"
 fi
 echo "==> Building host glibc binaries into ${target_dir_21}"
-cargo build --manifest-path "${repo_root_10}/Cargo.toml" --target-dir "${target_dir_21}" --release -p bt-haul -p bt-wg-bridge && __status=0 || __status=$?
+cargo build --manifest-path "${repo_root_10}/Cargo.toml" --target-dir "${target_dir_21}" --release -p bt-haul -p bt-wg-bridge -p bt-broker && __status=0 || __status=$?
 if [ "${__status}" != 0 ]; then
     die__109_v0 "host release build failed"
 fi
@@ -178,7 +178,17 @@ __status=$?
 if [ "${__status}" != 0 ]; then
     exit "${__status}"
 fi
+install_bin__110_v0 "${target_dir_21}/${musl_target_22}/release/bt-broker" "${out_dir_20}/bt-broker-musl"
+__status=$?
+if [ "${__status}" != 0 ]; then
+    exit "${__status}"
+fi
 install_bin__110_v0 "${target_dir_21}/release/bt-wg-bridge" "${out_dir_20}/bt-wg-bridge"
+__status=$?
+if [ "${__status}" != 0 ]; then
+    exit "${__status}"
+fi
+install_bin__110_v0 "${target_dir_21}/release/bt-broker" "${out_dir_20}/bt-broker"
 __status=$?
 if [ "${__status}" != 0 ]; then
     exit "${__status}"
@@ -188,5 +198,5 @@ __status=$?
 if [ "${__status}" != 0 ]; then
     exit "${__status}"
 fi
-echo "==> Installed 4 release binaries in ${out_dir_20}:"
-ls -lh "${out_dir_20}/bt-windowd" "${out_dir_20}/bt-wg-bridge-musl" "${out_dir_20}/bt-wg-bridge" "${out_dir_20}/bt-haul" && __status=0 || __status=$?
+echo "==> Installed 6 release binaries in ${out_dir_20}:"
+ls -lh "${out_dir_20}/bt-windowd" "${out_dir_20}/bt-wg-bridge-musl" "${out_dir_20}/bt-broker-musl" "${out_dir_20}/bt-wg-bridge" "${out_dir_20}/bt-broker" "${out_dir_20}/bt-haul" && __status=0 || __status=$?

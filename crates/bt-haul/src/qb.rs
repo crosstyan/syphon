@@ -605,11 +605,13 @@ mod tests {
                     rel_path: PathBuf::from("a.bin"),
                     offset: 0,
                     length: 8,
+                    is_padding: false,
                 },
                 TorrentFile {
                     rel_path: PathBuf::from("sub/b.bin"),
                     offset: 8,
                     length: 8,
+                    is_padding: false,
                 },
             ],
         };

@@ -1,4 +1,4 @@
-// Build all 4 release binaries (static musl workers + host glibc tools) into dist/.
+// Build all 6 release binaries (static musl workers + host glibc tools) into dist/.
 // Compile to zero-bashism POSIX sh with:
 //   amber build --target posix --no-proc bshchk deploy/build-dist.ab deploy/build-dist.sh
 
@@ -47,20 +47,22 @@ main {
     dir_create(out_dir)?
 
     echo("==> Building static musl binaries ({musl_target}) into {target_dir}")
-    $ cargo build --manifest-path "{repo_root}/Cargo.toml" --target-dir "{target_dir}" --release --target "{musl_target}" -p bt-windowd -p bt-wg-bridge $ failed {
+    $ cargo build --manifest-path "{repo_root}/Cargo.toml" --target-dir "{target_dir}" --release --target "{musl_target}" -p bt-windowd -p bt-wg-bridge -p bt-broker $ failed {
         die("musl release build failed")
     }
 
     echo("==> Building host glibc binaries into {target_dir}")
-    $ cargo build --manifest-path "{repo_root}/Cargo.toml" --target-dir "{target_dir}" --release -p bt-haul -p bt-wg-bridge $ failed {
+    $ cargo build --manifest-path "{repo_root}/Cargo.toml" --target-dir "{target_dir}" --release -p bt-haul -p bt-wg-bridge -p bt-broker $ failed {
         die("host release build failed")
     }
 
     install_bin("{target_dir}/{musl_target}/release/bt-windowd", "{out_dir}/bt-windowd")?
     install_bin("{target_dir}/{musl_target}/release/bt-wg-bridge", "{out_dir}/bt-wg-bridge-musl")?
+    install_bin("{target_dir}/{musl_target}/release/bt-broker", "{out_dir}/bt-broker-musl")?
     install_bin("{target_dir}/release/bt-wg-bridge", "{out_dir}/bt-wg-bridge")?
+    install_bin("{target_dir}/release/bt-broker", "{out_dir}/bt-broker")?
     install_bin("{target_dir}/release/bt-haul", "{out_dir}/bt-haul")?
 
-    echo("==> Installed 4 release binaries in {out_dir}:")
-    trust $ ls -lh "{out_dir}/bt-windowd" "{out_dir}/bt-wg-bridge-musl" "{out_dir}/bt-wg-bridge" "{out_dir}/bt-haul" $
+    echo("==> Installed 6 release binaries in {out_dir}:")
+    trust $ ls -lh "{out_dir}/bt-windowd" "{out_dir}/bt-wg-bridge-musl" "{out_dir}/bt-broker-musl" "{out_dir}/bt-wg-bridge" "{out_dir}/bt-broker" "{out_dir}/bt-haul" $
 }

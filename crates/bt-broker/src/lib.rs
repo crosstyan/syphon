@@ -1,5 +1,5 @@
 pub mod agent;
-pub mod cookie_tls;
+pub use bt_common::cookie_tls;
 pub mod hub;
 pub mod mux;
 pub mod protocol;

@@ -405,9 +405,12 @@ impl DiskWriter {
     }
 }
 
-/// Detect BEP-47 `.pad/` or legacy BitComet `._____padding_file_*` padding entries so we never
-/// materialize bogus padding files on disk.
+/// Detect BEP-47 `attr="p"` / `.pad/` or legacy BitComet `._____padding_file_*` padding entries
+/// so we never materialize bogus padding files on disk.
 pub fn is_padding_file(entry: &TorrentFile) -> bool {
+    if entry.is_padding {
+        return true;
+    }
     let mut components = entry.rel_path.components().peekable();
     if let Some(first) = components.peek()
         && first.as_os_str() == ".pad"
@@ -445,11 +448,13 @@ mod tests {
                     rel_path: PathBuf::from("a.bin"),
                     offset: 0,
                     length: 10,
+                    is_padding: false,
                 },
                 TorrentFile {
                     rel_path: PathBuf::from("sub/b.bin"),
                     offset: 10,
                     length: 15,
+                    is_padding: false,
                 },
             ],
         });
@@ -508,11 +513,13 @@ mod tests {
                     rel_path: PathBuf::from("existing.bin"),
                     offset: 0,
                     length: piece_len,
+                    is_padding: false,
                 },
                 TorrentFile {
                     rel_path: PathBuf::from("pack/x/data/ttdb/vfx/ttdb_vfx.ttpf"),
                     offset: piece_len,
                     length: lazy_len,
+                    is_padding: false,
                 },
             ],
         });
@@ -545,16 +552,25 @@ mod tests {
                 rel_path: PathBuf::from("empty/README.empty"),
                 offset: 0,
                 length: 0,
+                is_padding: false,
             },
             TorrentFile {
                 rel_path: PathBuf::from(".pad/0"),
                 offset: 0,
                 length: 0,
+                is_padding: true,
+            },
+            TorrentFile {
+                rel_path: PathBuf::from("bep47/attr_p_align"),
+                offset: 0,
+                length: 0,
+                is_padding: true,
             },
             TorrentFile {
                 rel_path: PathBuf::from("._____padding_file_0"),
                 offset: 0,
                 length: 0,
+                is_padding: false,
             },
         ];
 
@@ -565,6 +581,7 @@ mod tests {
                 rel_path: PathBuf::from(format!("shards/f{i:02}.bin")),
                 offset: concat.len() as u64,
                 length: 8,
+                is_padding: false,
             });
             concat.extend_from_slice(chunk.as_bytes());
         }
@@ -572,6 +589,7 @@ mod tests {
             rel_path: PathBuf::from("tail/marker.keep"),
             offset: concat.len() as u64,
             length: 0,
+            is_padding: false,
         });
 
         let piece_hashes: Vec<[u8; 20]> =
@@ -614,6 +632,7 @@ mod tests {
             0
         );
         assert!(!dir.path().join("pack/.pad").exists());
+        assert!(!dir.path().join("pack/bep47").exists());
         assert!(!dir.path().join("pack/._____padding_file_0").exists());
 
         for idx in 0..num_real_files {

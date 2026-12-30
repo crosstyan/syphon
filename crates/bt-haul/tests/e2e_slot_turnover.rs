@@ -5,11 +5,13 @@ use std::time::Duration;
 
 use bt_common::api::{AckRequest, AckResponse, HealthResponse, LeaseRequest, LeaseResponse, StatusResponse};
 use bt_common::torrent::TorrentMeta;
-use bt_haul::box_client::{BoxClient, BoxClientTuning, BoxEndpointSpec};
+use bt_haul::box_client::{
+    BoxClient, BoxClientTuning, BoxEndpointSpec, resolve_fleet_clients_with_tuning,
+};
 use bt_haul::coordinator::{HaulConfig, run_haul};
 use bt_haul::state::StateJournal;
 use bt_haul::writer::DiskWriter;
-use bt_windowd::server::{AppState, build_router};
+use bt_windowd::server::{AppState, build_router, serve_on_listener};
 use librqbit::{
     AddTorrent, AddTorrentOptions, ListenerMode, ListenerOptions, Session, SessionOptions,
 };
@@ -619,6 +621,7 @@ async fn timeout_on_piece_404_never_purges_remote_slot_and_fails_over_to_healthy
                         num_pieces: 406,
                         piece_length: 1024,
                         total_size,
+                        engine_error: None,
                     };
                     let b = serde_json::to_string(&h).unwrap();
                     let resp = format!(
@@ -651,6 +654,7 @@ async fn timeout_on_piece_404_never_purges_remote_slot_and_fails_over_to_healthy
                         rss_bytes: 1024 * 1024,
                         disk_free_bytes: 1024 * 1024 * 1024,
                         uptime_sec: 100,
+                        engine_error: None,
                     };
                     let b = serde_json::to_string(&st).unwrap();
                     let resp = format!(
@@ -902,6 +906,7 @@ async fn partial_preflight_and_dead_box_over_64_leases_revokes_and_fails_over_wi
                     num_pieces: 80,
                     piece_length: 4096,
                     total_size,
+                    engine_error: None,
                 };
                 let b = serde_json::to_string(&h).unwrap();
                 let resp = format!(
@@ -933,6 +938,7 @@ async fn partial_preflight_and_dead_box_over_64_leases_revokes_and_fails_over_wi
                     rss_bytes: 1024,
                     disk_free_bytes: 1024 * 1024 * 1024,
                     uptime_sec: 10,
+                    engine_error: None,
                 };
                 let b = serde_json::to_string(&st).unwrap();
                 let resp = format!(
@@ -1222,6 +1228,7 @@ async fn endgame_colease_steals_from_slow_box_and_cancels_cleanly_on_loser() {
                     num_pieces: 8,
                     piece_length: 8192,
                     total_size,
+                    engine_error: None,
                 };
                 let b = serde_json::to_string(&h).unwrap();
                 let resp = format!(
@@ -1254,6 +1261,7 @@ async fn endgame_colease_steals_from_slow_box_and_cancels_cleanly_on_loser() {
                     rss_bytes: 1024,
                     disk_free_bytes: 1024 * 1024 * 1024,
                     uptime_sec: 50,
+                    engine_error: None,
                 };
                 let b = serde_json::to_string(&st).unwrap();
                 let resp = format!(
@@ -1354,4 +1362,489 @@ async fn endgame_colease_steals_from_slow_box_and_cancels_cleanly_on_loser() {
     cancel.cancel();
     slow_srv.abort();
     let _ = fast_srv.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn brokerless_cookie_mtls_recovers_errored_engine_and_purges_active_slots() {
+    bt_common::cookie_tls::ensure_crypto_provider();
+
+    let tmp = tempdir().unwrap();
+    let seed_dir = tmp.path().join("seed");
+    let cache_dir = tmp.path().join("cache");
+    let state_dir = tmp.path().join("state");
+    let dest_dir = tmp.path().join("dest");
+    std::fs::create_dir_all(seed_dir.join("bundle")).unwrap();
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    std::fs::create_dir_all(&state_dir).unwrap();
+    std::fs::create_dir_all(&dest_dir).unwrap();
+
+    let piece_len = 16 * 1024usize;
+    let num_pieces = 8usize;
+    let payload: Vec<u8> = (0..(num_pieces * piece_len))
+        .map(|i| ((i * 43 + 19) % 251) as u8)
+        .collect();
+    std::fs::write(seed_dir.join("bundle/mtls.bin"), &payload).unwrap();
+
+    let torrent_bytes = make_multifile_torrent("bundle", &[(&["mtls.bin"], &payload)], piece_len);
+    let meta = Arc::new(TorrentMeta::from_bytes(&torrent_bytes).unwrap());
+
+    let cancel = CancellationToken::new();
+    let seeder_session = Session::new_with_opts(
+        seed_dir.clone(),
+        SessionOptions {
+            dht: None,
+            disable_trackers: true,
+            fastresume: false,
+            persistence: None,
+            listen: Some(ListenerOptions {
+                mode: ListenerMode::TcpOnly,
+                listen_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                enable_upnp_port_forwarding: false,
+                ipv4_only: true,
+                ..Default::default()
+            }),
+            cancellation_token: Some(cancel.clone()),
+            disable_local_service_discovery: true,
+            ipv4_only: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let seeder_handle = seeder_session
+        .add_torrent(
+            AddTorrent::from_bytes(torrent_bytes.clone()),
+            Some(AddTorrentOptions {
+                overwrite: true,
+                output_folder: Some(seed_dir.join("bundle").to_string_lossy().into_owned()),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap()
+        .into_handle()
+        .unwrap();
+    seeder_handle.wait_until_completed().await.unwrap();
+    let seeder_addr = seeder_session.listen_addr().unwrap();
+
+    let worker_session = Session::new_with_opts(
+        cache_dir.clone(),
+        SessionOptions {
+            dht: None,
+            disable_trackers: true,
+            fastresume: false,
+            persistence: None,
+            listen: Some(ListenerOptions {
+                mode: ListenerMode::TcpOnly,
+                listen_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                enable_upnp_port_forwarding: false,
+                ipv4_only: true,
+                ..Default::default()
+            }),
+            cancellation_token: Some(cancel.clone()),
+            disable_local_service_discovery: true,
+            ipv4_only: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let app_state = Arc::new(AppState::new(
+        worker_session,
+        4,
+        true,
+        false,
+        cache_dir,
+        state_dir,
+        None,
+        16,
+        vec![seeder_addr],
+    ));
+
+    // Preload the torrent and deliberately inject a fatal engine error BEFORE bt-haul connects!
+    app_state
+        .load_torrent_bytes(torrent_bytes.clone())
+        .await
+        .unwrap();
+    {
+        let g = app_state.torrent.read().await;
+        g.as_ref()
+            .unwrap()
+            .handle
+            .stop_with_error(anyhow::anyhow!("simulated transient disk hiccup"));
+    }
+
+    let cookie = "brokerless-fleet-cookie-secret-2026";
+    let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .unwrap();
+    let tls_addr = listener.local_addr().unwrap();
+    let srv_cancel = cancel.clone();
+    let router = build_router(app_state);
+    let srv_task = tokio::spawn(async move {
+        serve_on_listener(listener, router, Some(cookie), srv_cancel)
+            .await
+            .unwrap();
+    });
+
+    // Wrong cookie BoxClient must fail TLS handshake.
+    let bad_spec = BoxEndpointSpec::parse_with_cookie(
+        &format!("tlsbox=https://{tls_addr}@none"),
+        None,
+        None,
+        Some("wrong-cookie-secret-0000"),
+    )
+    .unwrap();
+    let bad_client = BoxClient::new_with_tuning(&bad_spec, fast_e2e_tuning()).unwrap();
+    assert!(bad_client.health().await.is_err());
+
+    // Matching cookie BoxClient observes `engine_error`, auto-recovers via POST /torrent in preflight,
+    // and completes 100% of the haul over Ed25519 cookie-mTLS!
+    let good_spec = BoxEndpointSpec::parse_with_cookie(
+        &format!("tlsbox=https://{tls_addr}@none"),
+        None,
+        None,
+        Some(cookie),
+    )
+    .unwrap();
+    let client = BoxClient::new_with_tuning(&good_spec, fast_e2e_tuning()).unwrap();
+    let pre_h = client.health().await.unwrap();
+    assert!(!pre_h.ok && pre_h.engine_error.is_some());
+
+    let journal =
+        StateJournal::load_or_create(tmp.path().join("haul-mtls.json"), &meta.infohash_hex)
+            .unwrap();
+    let writer = Arc::new(DiskWriter::new(meta.clone(), dest_dir.clone(), true));
+    let initial_have = vec![false; num_pieces];
+
+    let summary = tokio::time::timeout(
+        Duration::from_secs(20),
+        run_haul(
+            meta.clone(),
+            torrent_bytes,
+            &initial_have,
+            journal,
+            writer,
+            vec![client.clone()],
+            HaulConfig {
+                lease_target: 4,
+                workers_per_box: 2,
+                poll_interval: Duration::from_millis(50),
+                retry_cooldown: Duration::from_millis(50),
+                limit_pieces: None,
+                limit_bytes: None,
+            },
+            cancel.clone(),
+        ),
+    )
+    .await
+    .expect("brokerless cookie-mTLS haul timed out")
+    .expect("brokerless cookie-mTLS haul failed");
+
+    assert_eq!(summary.pieces_verified_this_run, 8);
+    assert_eq!(summary.remaining_missing, 0);
+    assert_eq!(
+        std::fs::read(dest_dir.join("bundle/mtls.bin")).unwrap(),
+        payload
+    );
+
+    // Lease active pieces and verify `purge_all()` (`PurgeRequest { include_active: true }`)
+    // clears both active and seeding slots in a single RPC!
+    client.lease_seed(vec![0, 1]).await.unwrap();
+    let pr = client.purge_all().await.unwrap();
+    assert!(pr.purged >= 2);
+    assert_eq!(pr.slots_free, 4);
+    assert_eq!(pr.slots_seeding, 0);
+
+    cancel.cancel();
+    srv_task.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn broker_cluster_discovery_hauls_across_direct_mtls_and_reverse_uplink_nodes() {
+    use std::collections::HashMap;
+    use bt_broker::agent::{AgentConfig, run_agent};
+    use bt_broker::hub::{HubConfig, serve_hub_on_listener};
+    use bt_broker::registry::{DirectPeerSpec, ProbePolicy};
+
+    bt_common::cookie_tls::ensure_crypto_provider();
+
+    let tmp = tempdir().unwrap();
+    let seed_dir = tmp.path().join("seed");
+    let dest_dir = tmp.path().join("dest");
+    std::fs::create_dir_all(seed_dir.join("bundle")).unwrap();
+    std::fs::create_dir_all(&dest_dir).unwrap();
+
+    let piece_len = 16 * 1024usize;
+    let num_pieces = 10usize;
+    let payload: Vec<u8> = (0..(num_pieces * piece_len))
+        .map(|i| ((i * 61 + 13) % 251) as u8)
+        .collect();
+    std::fs::write(seed_dir.join("bundle/cluster.bin"), &payload).unwrap();
+
+    let torrent_bytes =
+        make_multifile_torrent("bundle", &[(&["cluster.bin"], &payload)], piece_len);
+    let meta = Arc::new(TorrentMeta::from_bytes(&torrent_bytes).unwrap());
+
+    let cancel = CancellationToken::new();
+    let cookie = "cluster-broker-e2e-cookie-2026";
+
+    // Shared local BitTorrent seeder
+    let seeder_session = Session::new_with_opts(
+        seed_dir.clone(),
+        SessionOptions {
+            dht: None,
+            disable_trackers: true,
+            fastresume: false,
+            persistence: None,
+            listen: Some(ListenerOptions {
+                mode: ListenerMode::TcpOnly,
+                listen_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                enable_upnp_port_forwarding: false,
+                ipv4_only: true,
+                ..Default::default()
+            }),
+            cancellation_token: Some(cancel.clone()),
+            disable_local_service_discovery: true,
+            ipv4_only: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let seeder_handle = seeder_session
+        .add_torrent(
+            AddTorrent::from_bytes(torrent_bytes.clone()),
+            Some(AddTorrentOptions {
+                overwrite: true,
+                output_folder: Some(seed_dir.join("bundle").to_string_lossy().into_owned()),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap()
+        .into_handle()
+        .unwrap();
+    seeder_handle.wait_until_completed().await.unwrap();
+    let seeder_addr = seeder_session.listen_addr().unwrap();
+
+    // Node A ("hub-1"): direct cookie-mTLS bt-windowd
+    let cache_a = tmp.path().join("cache_a");
+    let state_a = tmp.path().join("state_a");
+    std::fs::create_dir_all(&cache_a).unwrap();
+    std::fs::create_dir_all(&state_a).unwrap();
+    let sess_a = Session::new_with_opts(
+        cache_a.clone(),
+        SessionOptions {
+            dht: None,
+            disable_trackers: true,
+            fastresume: false,
+            persistence: None,
+            listen: Some(ListenerOptions {
+                mode: ListenerMode::TcpOnly,
+                listen_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                enable_upnp_port_forwarding: false,
+                ipv4_only: true,
+                ..Default::default()
+            }),
+            cancellation_token: Some(cancel.clone()),
+            disable_local_service_discovery: true,
+            ipv4_only: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let app_a = Arc::new(AppState::new(
+        sess_a,
+        4,
+        true,
+        false,
+        cache_a,
+        state_a,
+        None,
+        16,
+        vec![seeder_addr],
+    ));
+    let lis_a = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .unwrap();
+    let addr_a = lis_a.local_addr().unwrap();
+    let cancel_a = cancel.clone();
+    let srv_a = tokio::spawn(async move {
+        serve_on_listener(lis_a, build_router(app_a), Some(cookie), cancel_a)
+            .await
+            .unwrap();
+    });
+
+    // Node B ("worker-2"): loopback plain-HTTP bt-windowd + reverse outbound `bt-broker agent` uplink!
+    let cache_b = tmp.path().join("cache_b");
+    let state_b = tmp.path().join("state_b");
+    std::fs::create_dir_all(&cache_b).unwrap();
+    std::fs::create_dir_all(&state_b).unwrap();
+    let sess_b = Session::new_with_opts(
+        cache_b.clone(),
+        SessionOptions {
+            dht: None,
+            disable_trackers: true,
+            fastresume: false,
+            persistence: None,
+            listen: Some(ListenerOptions {
+                mode: ListenerMode::TcpOnly,
+                listen_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                enable_upnp_port_forwarding: false,
+                ipv4_only: true,
+                ..Default::default()
+            }),
+            cancellation_token: Some(cancel.clone()),
+            disable_local_service_discovery: true,
+            ipv4_only: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let app_b = Arc::new(AppState::new(
+        sess_b,
+        4,
+        true,
+        false,
+        cache_b,
+        state_b,
+        None,
+        16,
+        vec![seeder_addr],
+    ));
+    let lis_b = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .unwrap();
+    let addr_b = lis_b.local_addr().unwrap();
+    let cancel_b = cancel.clone();
+    let srv_b = tokio::spawn(async move {
+        serve_on_listener(lis_b, build_router(app_b), None, cancel_b)
+            .await
+            .unwrap();
+    });
+
+    // Start `bt-broker hub` over cookie-mTLS `https://` supervising direct peer `hub-1`
+    let hub_lis = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .unwrap();
+    let hub_addr = hub_lis.local_addr().unwrap();
+    let hub_cfg = HubConfig {
+        listen: hub_addr,
+        cookie: Some(cookie.to_string()),
+        insecure_http: false,
+        windowd_token: None,
+        peers: vec![
+            DirectPeerSpec::parse(&format!("hub-1=https://{addr_a}@none"), None).unwrap(),
+        ],
+        tcp_allow: HashMap::new(),
+        probe_policy: ProbePolicy {
+            probe_interval: Duration::from_millis(80),
+            probe_timeout: Duration::from_secs(2),
+            backoff_base: Duration::from_millis(50),
+            backoff_max: Duration::from_millis(200),
+            quarantine_threshold: 3,
+            uplink_ping_interval: Duration::from_secs(5),
+        },
+    };
+    let cancel_hub = cancel.clone();
+    let hub_task = tokio::spawn(async move {
+        serve_hub_on_listener(hub_lis, hub_cfg, cancel_hub)
+            .await
+            .unwrap();
+    });
+
+    // Connect reverse outbound `bt-broker agent` for `worker-2` into `hub_addr`
+    let agent_cfg = AgentConfig {
+        hub: hub_addr.to_string(),
+        name: "worker-2".to_string(),
+        local_windowd: format!("http://{addr_b}"),
+        cookie: Some(cookie.to_string()),
+        insecure_http: false,
+        windowd_token: None,
+        socks5: None,
+        tcp_allow: HashMap::new(),
+        heartbeat_interval: Duration::from_millis(100),
+    };
+    let cancel_agent = cancel.clone();
+    let agent_task = tokio::spawn(async move {
+        let _ = run_agent(agent_cfg, cancel_agent).await;
+    });
+
+    // Wait until both `hub-1` (Direct) and `worker-2` (Uplink) report `online == true` via `bt-haul --broker`!
+    let broker_arg = format!("https://{hub_addr}@none");
+    let clients = {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Ok((Some(cluster), discovered)) = resolve_fleet_clients_with_tuning(
+                &[],
+                Some(&broker_arg),
+                None,
+                None,
+                Some(cookie),
+                fast_e2e_tuning(),
+            )
+            .await
+                && cluster.online_nodes == 2
+                && discovered.len() == 2
+            {
+                break discovered;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for 2 online broker nodes"
+            );
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    };
+
+    let mut names: Vec<&str> = clients.iter().map(BoxClient::name).collect();
+    names.sort_unstable();
+    assert_eq!(names, vec!["worker-2", "hub-1"]);
+
+    let journal =
+        StateJournal::load_or_create(tmp.path().join("haul-broker.json"), &meta.infohash_hex)
+            .unwrap();
+    let writer = Arc::new(DiskWriter::new(meta.clone(), dest_dir.clone(), true));
+    let initial_have = vec![false; num_pieces];
+
+    let summary = tokio::time::timeout(
+        Duration::from_secs(25),
+        run_haul(
+            meta.clone(),
+            torrent_bytes,
+            &initial_have,
+            journal,
+            writer,
+            clients,
+            HaulConfig {
+                lease_target: 4,
+                workers_per_box: 2,
+                poll_interval: Duration::from_millis(50),
+                retry_cooldown: Duration::from_millis(50),
+                limit_pieces: None,
+                limit_bytes: None,
+            },
+            cancel.clone(),
+        ),
+    )
+    .await
+    .expect("bt-haul --broker E2E timed out")
+    .expect("bt-haul --broker E2E failed");
+
+    assert_eq!(summary.pieces_verified_this_run, 10);
+    assert_eq!(summary.remaining_missing, 0);
+    assert_eq!(
+        std::fs::read(dest_dir.join("bundle/cluster.bin")).unwrap(),
+        payload
+    );
+
+    cancel.cancel();
+    let _ = agent_task.await;
+    let _ = hub_task.await;
+    let _ = srv_a.await;
+    let _ = srv_b.await;
 }

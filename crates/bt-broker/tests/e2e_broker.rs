@@ -117,6 +117,7 @@ async fn mock_health(State(st): State<Arc<MockWindowdState>>) -> Response {
         num_pieces: 16,
         piece_length: st.piece_data.len() as u64,
         total_size: (st.piece_data.len() as u64) * 16,
+        engine_error: None,
     })
     .into_response()
 }
@@ -152,6 +153,7 @@ async fn mock_status(State(st): State<Arc<MockWindowdState>>, headers: HeaderMap
         rss_bytes: 48 * 1024 * 1024,
         disk_free_bytes: 8 * 1024 * 1024 * 1024,
         uptime_sec: 123,
+        engine_error: None,
     })
     .into_response()
 }
@@ -176,6 +178,7 @@ async fn mock_post_torrent(
         num_pieces: 16,
         piece_length: st.piece_data.len() as u64,
         total_size: (st.piece_data.len() as u64) * 16,
+        engine_error: None,
     })
     .into_response()
 }

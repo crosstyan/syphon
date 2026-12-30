@@ -250,7 +250,7 @@ pub struct PreparedBox {
 }
 
 enum PreflightOutcome {
-    Healthy(StatusResponse),
+    Healthy(Box<StatusResponse>),
     Unreachable(String),
     Fatal(anyhow::Error),
 }
@@ -273,8 +273,28 @@ async fn preflight_one_box(
         Err(e) => return PreflightOutcome::Unreachable(format!("{e:#}")),
     };
 
-    if !health.loaded {
-        info!(box_id = %client.name(), "box has no torrent loaded; uploading .torrent");
+    if health.loaded
+        && health.infohash.is_some()
+        && health.infohash.as_deref() != Some(expected_infohash)
+    {
+        return PreflightOutcome::Fatal(anyhow::anyhow!(
+            "box {} already loaded different torrent {:?} (expected {})",
+            client.name(),
+            health.infohash,
+            expected_infohash
+        ));
+    }
+
+    if !health.loaded || health.engine_error.is_some() || !health.ok {
+        if health.engine_error.is_some() || !health.ok {
+            warn!(
+                box_id = %client.name(),
+                engine_error = ?health.engine_error,
+                "box engine is in error state during preflight; reloading .torrent to recover"
+            );
+        } else {
+            info!(box_id = %client.name(), "box has no torrent loaded; uploading .torrent");
+        }
         match client.upload_torrent(torrent_bytes.to_vec()).await {
             Ok(uploaded) => {
                 if uploaded.infohash.as_deref() != Some(expected_infohash) {
@@ -283,6 +303,11 @@ async fn preflight_one_box(
                         client.name(),
                         uploaded.infohash,
                         expected_infohash
+                    ));
+                }
+                if let Some(err) = uploaded.engine_error {
+                    return PreflightOutcome::Unreachable(format!(
+                        "engine remained in error after POST /torrent: {err}"
                     ));
                 }
             }
@@ -296,17 +321,16 @@ async fn preflight_one_box(
             }
             Err(e) => return PreflightOutcome::Unreachable(format!("{e:#}")),
         }
-    } else if health.infohash.as_deref() != Some(expected_infohash) {
-        return PreflightOutcome::Fatal(anyhow::anyhow!(
-            "box {} already loaded different torrent {:?} (expected {})",
-            client.name(),
-            health.infohash,
-            expected_infohash
-        ));
     }
 
     match client.status().await {
         Ok(st) => {
+            if let Some(err) = &st.engine_error {
+                return PreflightOutcome::Unreachable(format!(
+                    "box {} reported engine_error: {err}",
+                    client.name()
+                ));
+            }
             info!(
                 box_id = %client.name(),
                 slots_total = st.slots_total,
@@ -316,7 +340,7 @@ async fn preflight_one_box(
                 disk_free_gib = format!("{:.2}", st.disk_free_bytes as f64 / 1_073_741_824.0),
                 "box connected"
             );
-            PreflightOutcome::Healthy(st)
+            PreflightOutcome::Healthy(Box::new(st))
         }
         Err(HaulError::HttpStatus {
             status: 401 | 403, ..
@@ -358,7 +382,7 @@ pub async fn preflight_boxes(
                 healthy_count += 1;
                 prepared.push(PreparedBox {
                     client,
-                    initial_status: Some(st),
+                    initial_status: Some(*st),
                     startup_error: None,
                 });
             }
@@ -901,13 +925,35 @@ async fn step_box(
         return Ok(());
     }
 
-    // 2. Poll box status (auto-reload .torrent if the remote worker started or restarted empty).
+    // 2. Poll box status (auto-reload .torrent if the remote worker restarted empty or entered
+    //    ManagedTorrentState::Error).
     let mut st = client.status().await?;
-    if !st.loaded {
-        warn!(
-            box_id = %client.name(),
-            "box has no loaded torrent (restarted or newly recovered); uploading .torrent"
+    if st.loaded
+        && st.infohash.is_some()
+        && st.infohash.as_deref() != Some(meta.infohash_hex.as_str())
+    {
+        bail!(
+            "box {} is serving unexpected infohash {:?} (expected {})",
+            client.name(),
+            st.infohash,
+            meta.infohash_hex
         );
+    }
+
+    let mut reloaded_torrent = false;
+    if !st.loaded || st.engine_error.is_some() {
+        if let Some(ref err) = st.engine_error {
+            warn!(
+                box_id = %client.name(),
+                engine_error = %err,
+                "box reported engine_error; reloading .torrent to recover"
+            );
+        } else {
+            warn!(
+                box_id = %client.name(),
+                "box has no loaded torrent (restarted or newly recovered); uploading .torrent"
+            );
+        }
         let uploaded = client.upload_torrent(torrent_bytes.to_vec()).await?;
         if uploaded.infohash.as_deref() != Some(meta.infohash_hex.as_str()) {
             bail!(
@@ -916,13 +962,19 @@ async fn step_box(
                 uploaded.infohash
             );
         }
+        if let Some(err) = uploaded.engine_error {
+            bail!(
+                "box {} engine remained in error state after POST /torrent: {err}",
+                client.name()
+            );
+        }
+        reloaded_torrent = true;
         st = client.status().await?;
-    } else if st.infohash.as_deref() != Some(meta.infohash_hex.as_str()) {
+    }
+    if let Some(err) = &st.engine_error {
         bail!(
-            "box {} is serving unexpected infohash {:?} (expected {})",
-            client.name(),
-            st.infohash,
-            meta.infohash_hex
+            "box {} engine remained in error state after status check: {err}",
+            client.name()
         );
     }
 
@@ -961,7 +1013,8 @@ async fn step_box(
         let prev_uptime = s.boxes[box_idx].uptime_sec;
         let box_restarted = was_online
             && !s.boxes[box_idx].leased.is_empty()
-            && (st.uptime_sec < prev_uptime
+            && (reloaded_torrent
+                || st.uptime_sec < prev_uptime
                 || (st.slots_downloading + st.slots_ready + st.lease_queued == 0
                     && s.boxes[box_idx].pulling.is_empty()));
 

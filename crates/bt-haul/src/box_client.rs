@@ -1,16 +1,18 @@
+use std::collections::HashSet;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use bt_common::api::{
-    AckRequest, AckResponse, HealthResponse, LeaseRequest, LeaseResponse, PurgeResponse,
-    StatusResponse,
+    AckRequest, AckResponse, ClusterResponse, HealthResponse, LeaseRequest, LeaseResponse,
+    PurgeRequest, PurgeResponse, StatusResponse,
 };
+use bt_common::cookie_tls;
 use futures::StreamExt;
 use reqwest::header::{AUTHORIZATION, CONTENT_RANGE, RANGE};
 use reqwest::{Client, Proxy, StatusCode};
 use serde::de::DeserializeOwned;
 use tokio::time::timeout;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::error::HaulError;
 
@@ -58,52 +60,88 @@ pub struct BoxEndpointSpec {
     pub base_url: String,
     pub proxy: Option<String>,
     pub token: Option<String>,
+    pub cookie: Option<String>,
+}
+
+/// Split `http(s)://host:port[/path][@proxy|@none]` into `(base_url, effective_proxy)`.
+pub fn split_url_and_proxy(
+    raw_url: &str,
+    default_proxy: Option<&str>,
+) -> Result<(String, Option<String>)> {
+    let normalize_proxy = |p: &str| -> Option<String> {
+        let trimmed = p.trim();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("none")
+            || trimmed.eq_ignore_ascii_case("direct")
+        {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    };
+
+    let (url, proxy) = if let Some((u, p)) = raw_url.split_once('@') {
+        (u.trim(), normalize_proxy(p))
+    } else {
+        (raw_url.trim(), default_proxy.and_then(normalize_proxy))
+    };
+
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        bail!("invalid endpoint URL {raw_url:?}; expected http://... or https://...");
+    }
+
+    Ok((url.trim_end_matches('/').to_string(), proxy))
 }
 
 impl BoxEndpointSpec {
-    /// Parse `--box name=http://host:port` or `--box name=http://host:port@socks5h://...`
+    /// Parse `--box name=http(s)://host:port` or `--box name=http(s)://host:port@socks5h://...`
     /// (`@none` or `@direct` disables the default proxy for that box).
     pub fn parse(
         raw: &str,
         default_proxy: Option<&str>,
         default_token: Option<&str>,
     ) -> Result<Self> {
+        Self::parse_with_cookie(raw, default_proxy, default_token, None)
+    }
+
+    pub fn parse_with_cookie(
+        raw: &str,
+        default_proxy: Option<&str>,
+        default_token: Option<&str>,
+        default_cookie: Option<&str>,
+    ) -> Result<Self> {
         let (name, rest) = raw.split_once('=').ok_or_else(|| {
-            anyhow!("invalid --box {raw:?}; expected name=http://host:port[@proxy]")
+            anyhow!("invalid --box {raw:?}; expected name=http(s)://host:port[@proxy]")
         })?;
-        let (url, proxy) = if let Some((u, p)) = rest.split_once('@') {
-            let p_opt = if p.is_empty()
-                || p.eq_ignore_ascii_case("none")
-                || p.eq_ignore_ascii_case("direct")
-            {
-                None
-            } else {
-                Some(p.to_string())
-            };
-            (u, p_opt)
-        } else {
-            let p_opt = default_proxy.and_then(|p| {
-                if p.is_empty()
-                    || p.eq_ignore_ascii_case("none")
-                    || p.eq_ignore_ascii_case("direct")
-                {
-                    None
+        let name = name.trim();
+        if name.is_empty() {
+            bail!("invalid --box {raw:?}; box name cannot be empty");
+        }
+        let (base_url, proxy) = split_url_and_proxy(rest, default_proxy)
+            .with_context(|| format!("invalid --box {raw:?}"))?;
+
+        let token = default_token
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let cookie = default_cookie
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| {
+                if base_url.starts_with("https://") {
+                    cookie_tls::resolve_cookie(token.as_deref())
                 } else {
-                    Some(p.to_string())
+                    None
                 }
             });
-            (rest, p_opt)
-        };
-
-        if name.trim().is_empty() || !url.starts_with("http") {
-            bail!("invalid --box {raw:?}; expected name=http://...");
-        }
 
         Ok(Self {
-            name: name.trim().to_string(),
-            base_url: url.trim_end_matches('/').to_string(),
+            name: name.to_string(),
+            base_url,
             proxy,
-            token: default_token.map(ToString::to_string),
+            token,
+            cookie,
         })
     }
 }
@@ -124,6 +162,7 @@ impl BoxClient {
     }
 
     pub fn new_with_tuning(spec: &BoxEndpointSpec, tuning: BoxClientTuning) -> Result<Self> {
+        cookie_tls::ensure_crypto_provider();
         let mut ctrl_builder = Client::builder()
             .connect_timeout(tuning.ctrl_connect_timeout)
             .timeout(tuning.ctrl_timeout)
@@ -142,6 +181,28 @@ impl BoxClient {
         } else {
             ctrl_builder = ctrl_builder.no_proxy();
             stream_builder = stream_builder.no_proxy();
+        }
+
+        if spec.base_url.starts_with("https://") {
+            let resolved_cookie = spec
+                .cookie
+                .as_deref()
+                .or(spec.token.as_deref())
+                .map(ToString::to_string)
+                .or_else(|| cookie_tls::resolve_cookie(None))
+                .ok_or_else(|| {
+                    anyhow!(
+                        "https:// cookie-mTLS box {} ({}) requires --cookie (BT_CLUSTER_COOKIE) or --token (BT_WINDOWD_TOKEN)",
+                        spec.name,
+                        spec.base_url
+                    )
+                })?;
+            let tls_ctrl = cookie_tls::client_config(&resolved_cookie)
+                .with_context(|| format!("invalid cookie-mTLS config for box {}", spec.name))?;
+            let tls_stream = cookie_tls::client_config(&resolved_cookie)
+                .with_context(|| format!("invalid cookie-mTLS config for box {}", spec.name))?;
+            ctrl_builder = ctrl_builder.tls_backend_preconfigured(tls_ctrl);
+            stream_builder = stream_builder.tls_backend_preconfigured(tls_stream);
         }
 
         Ok(Self {
@@ -353,9 +414,30 @@ impl BoxClient {
     }
 
     pub async fn purge(&self) -> Result<PurgeResponse, HaulError> {
+        self.purge_with_options(false).await
+    }
+
+    /// Purge all slots on the worker, including active `Downloading`/`Ready` slots and queued leases.
+    pub async fn purge_all(&self) -> Result<PurgeResponse, HaulError> {
+        self.purge_with_options(true).await
+    }
+
+    pub async fn purge_with_options(
+        &self,
+        include_active: bool,
+    ) -> Result<PurgeResponse, HaulError> {
         let url = format!("{}/purge", self.base_url);
+        let req = PurgeRequest { include_active };
         self.send_ctrl_json("POST /purge", self.tuning.ctrl_max_attempts, || {
-            self.apply_auth(self.ctrl_client.post(&url))
+            self.apply_auth(self.ctrl_client.post(&url)).json(&req)
+        })
+        .await
+    }
+
+    pub async fn cluster(&self) -> Result<ClusterResponse, HaulError> {
+        let url = format!("{}/cluster", self.base_url);
+        self.send_ctrl_json("GET /cluster", self.tuning.startup_health_attempts, || {
+            self.apply_auth(self.ctrl_client.get(&url))
         })
         .await
     }
@@ -549,6 +631,174 @@ fn is_transient_http_status(status: StatusCode) -> bool {
             | StatusCode::GATEWAY_TIMEOUT
             | StatusCode::TOO_MANY_REQUESTS
     )
+}
+
+/// Query `GET /cluster` on a `bt-broker hub` (`https://` cookie-mTLS or `http://` `--insecure-http`)
+/// and construct drop-in `/nodes/{name}` `BoxEndpointSpec`s for all online nodes.
+pub async fn discover_broker_cluster_with_tuning(
+    broker_raw: &str,
+    default_proxy: Option<&str>,
+    default_token: Option<&str>,
+    default_cookie: Option<&str>,
+    tuning: BoxClientTuning,
+) -> Result<(ClusterResponse, Vec<BoxEndpointSpec>)> {
+    let (broker_base, proxy) = split_url_and_proxy(broker_raw, default_proxy)
+        .with_context(|| format!("invalid --broker {broker_raw:?}"))?;
+
+    let explicit_cookie = default_cookie
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| default_token.map(str::trim).filter(|s| !s.is_empty()));
+    let resolved_cookie = cookie_tls::resolve_cookie(explicit_cookie);
+    // When talking to `--insecure-http` hubs configured with `--cookie`, `HubState` expects
+    // `Authorization: Bearer <cookie>`; for `https://` cookie-mTLS hubs, sending or omitting
+    // Bearer is harmless and forwarded if `windowd_token` isn't overridden.
+    let bearer_token = default_token
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| {
+            if broker_base.starts_with("http://") {
+                resolved_cookie.clone()
+            } else {
+                None
+            }
+        });
+
+    let hub_spec = BoxEndpointSpec {
+        name: "broker-hub".to_string(),
+        base_url: broker_base.clone(),
+        proxy: proxy.clone(),
+        token: bearer_token.clone(),
+        cookie: resolved_cookie.clone(),
+    };
+    let hub_client = BoxClient::new_with_tuning(&hub_spec, tuning)?;
+    let cluster = hub_client
+        .cluster()
+        .await
+        .with_context(|| format!("failed to query broker cluster at {broker_base}/cluster"))?;
+
+    let mut specs = Vec::with_capacity(cluster.online_nodes);
+    for node in &cluster.nodes {
+        if !node.online {
+            continue;
+        }
+        specs.push(BoxEndpointSpec {
+            name: node.name.clone(),
+            base_url: format!("{broker_base}/nodes/{}", node.name),
+            proxy: proxy.clone(),
+            token: bearer_token.clone(),
+            cookie: resolved_cookie.clone(),
+        });
+    }
+
+    info!(
+        broker = %broker_base,
+        online_nodes = specs.len(),
+        total_nodes = cluster.total_nodes,
+        "discovered cluster nodes from bt-broker"
+    );
+
+    Ok((cluster, specs))
+}
+
+/// Resolve fleet `BoxClient`s from optional `--broker` auto-discovery plus zero or more `--box` specs.
+pub async fn resolve_fleet_clients_with_tuning(
+    boxes: &[String],
+    broker: Option<&str>,
+    default_proxy: Option<&str>,
+    default_token: Option<&str>,
+    default_cookie: Option<&str>,
+    tuning: BoxClientTuning,
+) -> Result<(Option<ClusterResponse>, Vec<BoxClient>)> {
+    if boxes.is_empty() && broker.is_none() {
+        bail!("at least one --box or --broker must be provided");
+    }
+
+    let mut seen_names = HashSet::new();
+    let mut specs = Vec::new();
+    let mut cluster_snap = None;
+
+    if let Some(broker_raw) = broker {
+        let (cluster, broker_specs) = discover_broker_cluster_with_tuning(
+            broker_raw,
+            default_proxy,
+            default_token,
+            default_cookie,
+            tuning.clone(),
+        )
+        .await?;
+        for sp in broker_specs {
+            if seen_names.insert(sp.name.clone()) {
+                specs.push(sp);
+            }
+        }
+        cluster_snap = Some(cluster);
+    }
+
+    for raw in boxes {
+        let sp = BoxEndpointSpec::parse_with_cookie(
+            raw,
+            default_proxy,
+            default_token,
+            default_cookie,
+        )?;
+        if !seen_names.insert(sp.name.clone()) {
+            bail!("duplicate box name {:?} across --broker / --box endpoints", sp.name);
+        }
+        specs.push(sp);
+    }
+
+    if specs.is_empty() {
+        if let Some(cluster) = &cluster_snap {
+            let details: Vec<String> = cluster
+                .nodes
+                .iter()
+                .map(|n| {
+                    format!(
+                        "{} (state={:?}, err={})",
+                        n.name,
+                        n.state,
+                        n.last_error.as_deref().unwrap_or("none")
+                    )
+                })
+                .collect();
+            bail!(
+                "bt-broker reported 0 online nodes out of {} registered ({})",
+                cluster.total_nodes,
+                if details.is_empty() {
+                    "no peers or uplinks registered".to_string()
+                } else {
+                    details.join(", ")
+                }
+            );
+        }
+        bail!("no fleet boxes resolved");
+    }
+
+    let mut clients = Vec::with_capacity(specs.len());
+    for sp in &specs {
+        clients.push(BoxClient::new_with_tuning(sp, tuning.clone())?);
+    }
+    Ok((cluster_snap, clients))
+}
+
+pub async fn resolve_fleet_clients(
+    boxes: &[String],
+    broker: Option<&str>,
+    default_proxy: Option<&str>,
+    default_token: Option<&str>,
+    default_cookie: Option<&str>,
+) -> Result<(Option<ClusterResponse>, Vec<BoxClient>)> {
+    resolve_fleet_clients_with_tuning(
+        boxes,
+        broker,
+        default_proxy,
+        default_token,
+        default_cookie,
+        BoxClientTuning::default(),
+    )
+    .await
 }
 
 #[cfg(test)]

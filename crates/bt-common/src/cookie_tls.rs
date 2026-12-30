@@ -19,7 +19,7 @@ pub const ENV_CLUSTER_COOKIE: &str = "BT_CLUSTER_COOKIE";
 pub const ENV_WINDOWD_TOKEN: &str = "BT_WINDOWD_TOKEN";
 
 const HKDF_SALT: &[u8] = b"bt-broker-cookie-tls-v1";
-const MIN_COOKIE_LEN: usize = 8;
+pub const MIN_COOKIE_LEN: usize = 8;
 
 /// Install the pure-Rust `rustls-rustcrypto` provider as process default if not yet set.
 /// Safe to call multiple times and 100% C-free for `x86_64-unknown-linux-musl` static builds.
@@ -75,10 +75,11 @@ pub fn server_config(cookie: &str) -> Result<ServerConfig> {
         .add(material.ca_cert)
         .context("failed to register cookie-derived Root CA in server RootCertStore")?;
 
-    let client_verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone())
-        .clear_root_hint_subjects()
-        .build()
-        .context("failed to build cookie mTLS client verifier")?;
+    let client_verifier =
+        WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone())
+            .clear_root_hint_subjects()
+            .build()
+            .context("failed to build cookie mTLS client verifier")?;
 
     let mut cfg = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
@@ -127,7 +128,7 @@ pub fn client_config(cookie: &str) -> Result<ClientConfig> {
     Ok(cfg)
 }
 
-fn validate_cookie(cookie: &str) -> Result<()> {
+pub fn validate_cookie(cookie: &str) -> Result<()> {
     if cookie.trim().len() < MIN_COOKIE_LEN {
         bail!("cluster cookie must be at least {MIN_COOKIE_LEN} non-whitespace characters");
     }
@@ -326,11 +327,12 @@ fn build_leaf_extensions() -> Vec<u8> {
     let eku_val = der_seq(&[&server_auth, &client_auth]);
     let eku_ext = der_extension(&[0x55, 0x1d, 0x25], false, &eku_val);
 
-    // SubjectAltName (2.5.29.17): DNS:bt-broker.internal, DNS:localhost, IP:127.0.0.1
-    let dns_internal = der_tlv(0x82, b"bt-broker.internal");
+    // SubjectAltName (2.5.29.17): DNS:bt-broker.internal, DNS:bt-windowd.internal, DNS:localhost, IP:127.0.0.1
+    let dns_broker = der_tlv(0x82, b"bt-broker.internal");
+    let dns_windowd = der_tlv(0x82, b"bt-windowd.internal");
     let dns_localhost = der_tlv(0x82, b"localhost");
     let ip_loopback = der_tlv(0x87, &[127, 0, 0, 1]);
-    let san_val = der_seq(&[&dns_internal, &dns_localhost, &ip_loopback]);
+    let san_val = der_seq(&[&dns_broker, &dns_windowd, &dns_localhost, &ip_loopback]);
     let san_ext = der_extension(&[0x55, 0x1d, 0x11], false, &san_val);
 
     let ext_seq = der_seq(&[&bc_ext, &ku_ext, &eku_ext, &san_ext]);

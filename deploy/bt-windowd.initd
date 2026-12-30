@@ -2,9 +2,11 @@
 # bt-windowd — Fixed-slot NVMe BitTorrent window worker (static musl Rust).
 #
 # Configure overrides in /etc/conf.d/bt-windowd (see bt-windowd.confd.example):
-#   - Set BT_LISTEN to this node's wg0 overlay IP (e.g. "10.99.0.2:65225"),
-#     NEVER "0.0.0.0:65225" over plaintext public WAN.
-#   - Set BT_WINDOWD_TOKEN to require Bearer authentication on all API calls.
+#   - Brokerless WAN mode: set BT_TLS="yes", BT_LISTEN="0.0.0.0:65225", and
+#     BT_CLUSTER_COOKIE (or BT_WINDOWD_TOKEN) for zero-CA Ed25519 cookie-mTLS.
+#   - Overlay / local agent mode: set BT_LISTEN to 127.0.0.1:65225 (behind
+#     bt-broker agent) or this node's wg0 IP ("10.99.0.x:65225"). NEVER bind
+#     0.0.0.0:65225 without BT_TLS="yes".
 #   - Omit BT_TORRENT unless pre-seeding a specific file; bt-windowd reloads
 #     ${BT_STATE_DIR}/active.torrent automatically or waits for POST /torrent.
 description="bt-windowd NVMe slot-cache BitTorrent worker"
@@ -21,6 +23,11 @@ command_args="--listen ${BT_LISTEN:-127.0.0.1:65225} \
     --worker-threads ${BT_WORKER_THREADS:-1} \
     --log-format ${BT_LOG_FORMAT:-json}"
 
+case "${BT_TLS:-no}" in
+    1|[Yy][Ee][Ss]|[Tt][Rr][Uu][Ee])
+        command_args="${command_args} --tls"
+        ;;
+esac
 if [ -n "${BT_TORRENT:-}" ]; then
     command_args="${command_args} --torrent ${BT_TORRENT}"
 fi
@@ -54,6 +61,12 @@ start_pre() {
         unset BT_WINDOWD_TOKEN
     fi
     unset _bt_tok
+
+    if [ -n "${BT_CLUSTER_COOKIE:-}" ]; then
+        export BT_CLUSTER_COOKIE="${BT_CLUSTER_COOKIE}"
+    else
+        unset BT_CLUSTER_COOKIE
+    fi
 
     if [ -n "${BT_USER:-}" ]; then
         checkpath --directory --mode 0750 --owner "${BT_USER}" "${BT_CACHE_DIR:-/srv/bt}"

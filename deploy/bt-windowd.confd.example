@@ -1,8 +1,15 @@
 # Example OpenRC configuration for /etc/conf.d/bt-windowd (chmod 0600)
 #
-# Bind HTTP API strictly to this node's wg0 overlay IP (or 127.0.0.1 if accessed
-# via local proxy exit). NEVER bind 0.0.0.0:65225 on a public-IP interface.
-BT_LISTEN="10.99.0.2:65225"
+# Mode A — Brokerless WAN cookie-mTLS (1 binary per worker, zero hub SPOF):
+#   BT_TLS="yes"
+#   BT_LISTEN="0.0.0.0:65225"
+#
+# Mode B — Loopback behind `bt-broker agent` or WireGuard `wg0` overlay:
+#   BT_TLS="no"
+#   BT_LISTEN="127.0.0.1:65225"   # or "10.99.0.2:65225" on wg0
+#   (NEVER bind 0.0.0.0:65225 when BT_TLS="no")
+BT_TLS="yes"
+BT_LISTEN="0.0.0.0:65225"
 
 # Public BitTorrent swarm TCP + DHT UDP port
 BT_PORT="6891"
@@ -15,8 +22,11 @@ BT_STATE_DIR="/var/lib/bt-windowd"
 # Optional unprivileged service user[:group] (e.g. "bt-windowd:bt-windowd")
 # BT_USER="bt-windowd:bt-windowd"
 
-# Static Bearer token required on HTTP API calls (generate with: openssl rand -hex 24)
+# Shared secret for zero-CA cookie-mTLS (when BT_TLS="yes") or HTTP Bearer auth
+# (generate with: openssl rand -hex 24)
 BT_WINDOWD_TOKEN="replace-with-openssl-rand-hex-24"
+# Optional separate cluster cookie override (defaults to BT_WINDOWD_TOKEN when omitted)
+# BT_CLUSTER_COOKIE="replace-with-openssl-rand-hex-24"
 
 # Optional initial .torrent path (omit to use POST /torrent + active.torrent auto-reload)
 # BT_TORRENT="/var/lib/bt-windowd/initial.torrent"

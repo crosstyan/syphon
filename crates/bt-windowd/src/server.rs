@@ -20,18 +20,28 @@ use bt_common::api::{
     AckRequest, AckResponse, HealthResponse, LeaseRequest, LeaseResponse, PurgeRequest,
     PurgeResponse, StatusResponse,
 };
+use bt_common::cookie_tls;
 use bt_common::torrent::TorrentMeta;
+use hyper::server::conn::http1;
+use hyper_util::rt::TokioIo;
+use hyper_util::service::TowerToHyperService;
 use librqbit::api::TorrentIdOrHash;
 use librqbit::storage::StorageFactoryExt;
 use librqbit::{AddTorrent, AddTorrentOptions, ManagedTorrent, Session};
 use serde::{Deserialize, Serialize};
+use tokio::net::TcpListener;
 use tokio::sync::{Mutex, Notify, RwLock};
+use tokio::task::JoinSet;
+use tokio::time::timeout;
+use tokio_rustls::TlsAcceptor;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::slot_store::{SlotReadGuard, SlotStorageFactory, SlotStore};
 
 const STREAM_CHUNK_BYTES: usize = 256 * 1024;
 const MAX_TORRENT_UPLOAD_BYTES: usize = 32 * 1024 * 1024;
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 pub const ACCOUNTING_FLUSH_INTERVAL: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -1073,6 +1083,94 @@ pub(crate) fn statvfs_free_bytes(path: &Path) -> u64 {
     (stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64)
 }
 
+/// Serve `bt-windowd` on an already-bound `TcpListener`, either over plain HTTP or over
+/// zero-CA cookie-mTLS (`tls_cookie = Some(cookie)`), shutting down gracefully when `cancel` fires.
+pub async fn serve_on_listener(
+    listener: TcpListener,
+    router: Router,
+    tls_cookie: Option<&str>,
+    cancel: CancellationToken,
+) -> Result<()> {
+    let Some(cookie) = tls_cookie else {
+        return axum::serve(listener, router)
+            .with_graceful_shutdown(async move {
+                cancel.cancelled().await;
+            })
+            .await
+            .context("HTTP server error");
+    };
+
+    let server_cfg = cookie_tls::server_config(cookie)?;
+    let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
+    let mut conns = JoinSet::new();
+
+    loop {
+        while conns.try_join_next().is_some() {}
+
+        let accepted = tokio::select! {
+            _ = cancel.cancelled() => break,
+            res = listener.accept() => res,
+        };
+        let (tcp_stream, peer_addr) = match accepted {
+            Ok(pair) => pair,
+            Err(e) => {
+                warn!(error = %e, "TLS TCP accept error");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
+        };
+        let _ = tcp_stream.set_nodelay(true);
+
+        let router_conn = router.clone();
+        let acceptor_conn = acceptor.clone();
+        let conn_cancel = cancel.clone();
+        conns.spawn(async move {
+            let tls_stream = match timeout(TLS_HANDSHAKE_TIMEOUT, acceptor_conn.accept(tcp_stream))
+                .await
+            {
+                Ok(Ok(s)) => s,
+                Ok(Err(e)) => {
+                    debug!(
+                        peer = %peer_addr,
+                        error = %e,
+                        "rejected unauthorized/invalid cookie-mTLS client"
+                    );
+                    return;
+                }
+                Err(_) => {
+                    debug!(peer = %peer_addr, "cookie-mTLS handshake timed out");
+                    return;
+                }
+            };
+
+            let service = TowerToHyperService::new(router_conn);
+            let conn = http1::Builder::new()
+                .keep_alive(true)
+                .preserve_header_case(true)
+                .serve_connection(TokioIo::new(tls_stream), service);
+            tokio::pin!(conn);
+            tokio::select! {
+                _ = conn_cancel.cancelled() => {
+                    conn.as_mut().graceful_shutdown();
+                    let _ = timeout(Duration::from_secs(2), &mut conn).await;
+                }
+                res = &mut conn => {
+                    if let Err(e) = res {
+                        debug!(peer = %peer_addr, error = %e, "TLS HTTP connection ended");
+                    }
+                }
+            }
+        });
+    }
+
+    let _ = timeout(Duration::from_secs(2), async {
+        while conns.join_next().await.is_some() {}
+    })
+    .await;
+    conns.abort_all();
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::net::{Ipv4Addr, SocketAddr};
@@ -1091,7 +1189,7 @@ mod tests {
     use tempfile::tempdir;
     use tokio_util::sync::CancellationToken;
 
-    use super::{AppState, build_router, constant_time_eq, parse_byte_range};
+    use super::{AppState, build_router, constant_time_eq, parse_byte_range, serve_on_listener};
 
     fn make_single_file_torrent(name: &str, data: &[u8], piece_len: usize) -> Vec<u8> {
         let mut pieces = Vec::new();
@@ -1536,5 +1634,102 @@ mod tests {
 
         cancel.cancel();
         let _ = srv_task.await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cookie_mtls_listener_accepts_matching_cookie_and_rejects_unauthenticated_clients() {
+        bt_common::cookie_tls::ensure_crypto_provider();
+        let tmp = tempdir().unwrap();
+        let cache_dir = tmp.path().join("cache");
+        let state_dir = tmp.path().join("state");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        let cancel = CancellationToken::new();
+        let session = Session::new_with_opts(
+            cache_dir.clone(),
+            SessionOptions {
+                dht: None,
+                disable_trackers: true,
+                fastresume: false,
+                persistence: None,
+                listen: None,
+                cancellation_token: Some(cancel.clone()),
+                disable_local_service_discovery: true,
+                ipv4_only: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let state = Arc::new(AppState::new(
+            session,
+            2,
+            true,
+            false,
+            cache_dir,
+            state_dir,
+            None,
+            16,
+            vec![],
+        ));
+        let listener = tokio::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_cancel = cancel.clone();
+        let router = build_router(state);
+        let cookie = "windowd-mtls-cookie-secret-1234";
+        let srv_task = tokio::spawn(async move {
+            serve_on_listener(listener, router, Some(cookie), srv_cancel)
+                .await
+                .unwrap();
+        });
+
+        // 1. Plain HTTP scanner must fail before receiving any HTTP response.
+        let plain_client = reqwest::Client::builder().no_proxy().build().unwrap();
+        assert!(
+            plain_client
+                .get(format!("http://{addr}/health"))
+                .send()
+                .await
+                .is_err()
+        );
+
+        // 2. Wrong cookie mTLS client must be rejected at TLS handshake.
+        let bad_tls = bt_common::cookie_tls::client_config("wrong-cookie-secret-9999").unwrap();
+        let bad_client = reqwest::Client::builder()
+            .no_proxy()
+            .tls_backend_preconfigured(bad_tls)
+            .build()
+            .unwrap();
+        assert!(
+            bad_client
+                .get(format!("https://{addr}/health"))
+                .send()
+                .await
+                .is_err()
+        );
+
+        // 3. Matching cookie mTLS client succeeds cleanly!
+        let good_tls = bt_common::cookie_tls::client_config(cookie).unwrap();
+        let good_client = reqwest::Client::builder()
+            .no_proxy()
+            .tls_backend_preconfigured(good_tls)
+            .build()
+            .unwrap();
+        let h: HealthResponse = good_client
+            .get(format!("https://{addr}/health"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(h.ok && !h.loaded);
+
+        cancel.cancel();
+        srv_task.await.unwrap();
     }
 }

@@ -4,8 +4,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, Result};
-use bt_windowd::server::{AppState, build_router};
+use anyhow::{Context, Result, bail};
+use bt_common::cookie_tls;
+use bt_windowd::server::{AppState, build_router, serve_on_listener};
 use clap::{Parser, ValueEnum};
 use librqbit::limits::LimitsConfig;
 use librqbit::{
@@ -51,9 +52,17 @@ struct Args {
     #[arg(long)]
     torrent: Option<PathBuf>,
 
-    /// Optional static Bearer auth token for API requests.
-    #[arg(long, env = "BT_WINDOWD_TOKEN")]
+    /// Optional static Bearer auth token for API requests (also serves as fallback secret for --tls).
+    #[arg(long, env = "BT_WINDOWD_TOKEN", hide_env_values = true)]
     token: Option<String>,
+
+    /// Serve the HTTP API over zero-CA Ed25519 cookie-mTLS (derived from --cookie / BT_CLUSTER_COOKIE / --token).
+    #[arg(long, env = "BT_WINDOWD_TLS", default_value_t = false)]
+    tls: bool,
+
+    /// Optional shared cluster cookie for --tls (falls back to BT_CLUSTER_COOKIE, --token, or BT_WINDOWD_TOKEN).
+    #[arg(long, env = "BT_CLUSTER_COOKIE", hide_env_values = true)]
+    cookie: Option<String>,
 
     /// Maximum concurrent peer connections per torrent.
     #[arg(long, default_value_t = 160)]
@@ -232,6 +241,37 @@ async fn async_main(args: Args, worker_threads: usize) -> Result<()> {
         ..Default::default()
     };
 
+    let raw_token = args.token.clone().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let raw_cookie = args.cookie.clone().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let tls_cookie = if args.tls {
+        let resolved = cookie_tls::resolve_cookie(raw_cookie.as_deref().or(raw_token.as_deref()))
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "--tls requires --cookie (BT_CLUSTER_COOKIE) or --token (BT_WINDOWD_TOKEN) with at least {} characters",
+                    cookie_tls::MIN_COOKIE_LEN
+                )
+            })?;
+        cookie_tls::validate_cookie(&resolved)?;
+        Some(resolved)
+    } else {
+        if args.listen.ip().is_unspecified() && raw_token.is_none() {
+            bail!(
+                "refusing to bind plaintext unauthenticated HTTP API on {}; enable --tls or set --token / bind loopback/wg0",
+                args.listen
+            );
+        }
+        None
+    };
+
+    // Under cookie-mTLS, the TLS handshake already enforces mutual possession of `tls_cookie`
+    // before parsing any HTTP bytes; only require an additional HTTP Bearer token if `--token`
+    // was explicitly configured to a secret distinct from `tls_cookie`.
+    let effective_http_token = if let Some(ref c) = tls_cookie {
+        raw_token.filter(|t| t != c)
+    } else {
+        raw_token
+    };
+
     let session = Session::new_with_opts(args.cache_dir.clone(), session_opts)
         .await
         .context("failed to initialize librqbit session")?;
@@ -243,7 +283,7 @@ async fn async_main(args: Args, worker_threads: usize) -> Result<()> {
         args.allow_private,
         args.cache_dir.clone(),
         args.state_dir.clone(),
-        args.token.clone().filter(|s| !s.is_empty()),
+        effective_http_token,
         args.peer_limit,
         args.initial_peers.clone(),
     ));
@@ -293,7 +333,12 @@ async fn async_main(args: Args, worker_threads: usize) -> Result<()> {
         .with_context(|| format!("failed to bind HTTP API on {}", args.listen))?;
 
     info!(
-        http = %args.listen,
+        listen = %args.listen,
+        tls = tls_cookie.is_some(),
+        cookie_fp = tls_cookie
+            .as_deref()
+            .map(cookie_tls::cookie_fingerprint)
+            .unwrap_or_else(|| "none".to_string()),
         bt_port = args.bt_port,
         slots = args.slots,
         cache_dir = %args.cache_dir.display(),
@@ -301,14 +346,13 @@ async fn async_main(args: Args, worker_threads: usize) -> Result<()> {
     );
 
     let shutdown_cancel = cancel.clone();
-    let serve_res = axum::serve(listener, router)
-        .with_graceful_shutdown(async move {
-            wait_for_shutdown_signal().await;
-            info!("shutdown signal received");
-            shutdown_cancel.cancel();
-        })
-        .await
-        .context("HTTP server error");
+    tokio::spawn(async move {
+        wait_for_shutdown_signal().await;
+        info!("shutdown signal received");
+        shutdown_cancel.cancel();
+    });
+
+    let serve_res = serve_on_listener(listener, router, tls_cookie.as_deref(), cancel).await;
 
     app_state.flush_accounting().await;
     serve_res

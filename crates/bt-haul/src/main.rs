@@ -5,7 +5,10 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use bt_common::torrent::{TorrentMeta, load_fastresume_bitfield};
-use bt_haul::box_client::{BoxClient, BoxEndpointSpec};
+use bt_haul::box_client::{
+    BoxClient, BoxClientTuning, BoxEndpointSpec, discover_broker_cluster_with_tuning,
+    resolve_fleet_clients,
+};
 use bt_haul::coordinator::{HaulConfig, HaulSummary, preflight_boxes, run_haul_prepared};
 use bt_haul::qb::QbClient;
 use bt_haul::state::StateJournal;
@@ -52,14 +55,20 @@ enum Command {
         qb_pass: Option<String>,
     },
 
-    /// Query live status of one or more remote bt-windowd boxes (and optional unified home + fleet ratio ledger).
+    /// Query live status of one or more remote bt-windowd boxes or a bt-broker cluster (and optional unified home + fleet ratio ledger).
     Status {
-        #[arg(long = "box", required = true)]
+        /// Repeatable box spec: name=http(s)://host:65225[@proxy|@none]
+        #[arg(long = "box", required_unless_present = "broker")]
         boxes: Vec<String>,
-        #[arg(long, default_value = "socks5h://127.0.0.1:1080")]
+        /// Optional bt-broker hub URL (e.g. https://198.51.100.10:65226[@proxy|@none]) to auto-discover cluster nodes.
+        #[arg(long)]
+        broker: Option<String>,
+        #[arg(long, env = "BT_HAUL_PROXY", default_value = "socks5h://127.0.0.1:1080")]
         proxy: String,
         #[arg(long, env = "BT_WINDOWD_TOKEN", hide_env_values = true)]
         token: Option<String>,
+        #[arg(long, env = "BT_CLUSTER_COOKIE", hide_env_values = true)]
+        cookie: Option<String>,
         /// Optional .torrent file (used to compute effective ratio vs full torrent size).
         #[arg(long)]
         torrent: Option<PathBuf>,
@@ -72,16 +81,22 @@ enum Command {
         qb_pass: Option<String>,
     },
 
-    /// Assign disjoint swarm-seeding piece windows across bt-windowd boxes (0 relay data bytes), or --purge seeding slots.
+    /// Assign disjoint swarm-seeding piece windows across bt-windowd boxes (0 relay data bytes), or --purge all slots.
     Seed {
-        #[arg(long)]
-        torrent: PathBuf,
-        #[arg(long = "box", required = true)]
+        #[arg(long, required_unless_present = "purge")]
+        torrent: Option<PathBuf>,
+        /// Repeatable box spec: name=http(s)://host:65225[@proxy|@none]
+        #[arg(long = "box", required_unless_present = "broker")]
         boxes: Vec<String>,
-        #[arg(long, default_value = "socks5h://127.0.0.1:1080")]
+        /// Optional bt-broker hub URL (e.g. https://198.51.100.10:65226[@proxy|@none]) to auto-discover cluster nodes.
+        #[arg(long)]
+        broker: Option<String>,
+        #[arg(long, env = "BT_HAUL_PROXY", default_value = "socks5h://127.0.0.1:1080")]
         proxy: String,
         #[arg(long, env = "BT_WINDOWD_TOKEN", hide_env_values = true)]
         token: Option<String>,
+        #[arg(long, env = "BT_CLUSTER_COOKIE", hide_env_values = true)]
+        cookie: Option<String>,
         /// Pieces to lease per box (defaults to slot_pct% of each box's slots_total).
         #[arg(long)]
         slots_per_box: Option<usize>,
@@ -91,12 +106,12 @@ enum Command {
         /// Shuffle piece assignment instead of contiguous disjoint shards.
         #[arg(long, default_value_t = false)]
         shuffle: bool,
-        /// Cancel active leases and evict/hole-punch all seeding slots on the specified boxes.
+        /// Cancel active leases and evict/hole-punch all slots (include_active=true) on the target boxes.
         #[arg(long, default_value_t = false)]
         purge: bool,
     },
 
-    /// Run the distributed coordinator + puller loop across one or more bt-windowd boxes.
+    /// Run the distributed coordinator + puller loop across one or more bt-windowd boxes or a bt-broker cluster.
     Run {
         #[arg(long)]
         torrent: PathBuf,
@@ -106,14 +121,19 @@ enum Command {
         dest: PathBuf,
         #[arg(long, default_value = "bt-haul-state.json")]
         state: PathBuf,
-        /// Repeatable box spec: name=http://127.0.0.1:65225[@proxy|@none]
-        #[arg(long = "box", required = true)]
+        /// Repeatable box spec: name=http(s)://host:65225[@proxy|@none]
+        #[arg(long = "box", required_unless_present = "broker")]
         boxes: Vec<String>,
+        /// Optional bt-broker hub URL (e.g. https://198.51.100.10:65226[@proxy|@none]) to auto-discover cluster nodes.
+        #[arg(long)]
+        broker: Option<String>,
         /// Default SOCKS5/HTTP proxy (pass "none" or "direct" for direct connections).
-        #[arg(long, default_value = "socks5h://127.0.0.1:1080")]
+        #[arg(long, env = "BT_HAUL_PROXY", default_value = "socks5h://127.0.0.1:1080")]
         proxy: String,
         #[arg(long, env = "BT_WINDOWD_TOKEN", hide_env_values = true)]
         token: Option<String>,
+        #[arg(long, env = "BT_CLUSTER_COOKIE", hide_env_values = true)]
+        cookie: Option<String>,
         /// Target active leased pieces per box (capped by box slots_total).
         #[arg(long, default_value_t = 224)]
         lease_target: usize,
@@ -242,8 +262,10 @@ async fn async_main() -> Result<()> {
 
         Command::Status {
             boxes,
+            broker,
             proxy,
             token,
+            cookie,
             torrent,
             qb_url,
             qb_user,
@@ -251,8 +273,10 @@ async fn async_main() -> Result<()> {
         } => {
             cmd_status(
                 boxes,
+                broker,
                 proxy,
                 token,
+                cookie,
                 torrent,
                 qb_url,
                 qb_user,
@@ -264,8 +288,10 @@ async fn async_main() -> Result<()> {
         Command::Seed {
             torrent,
             boxes,
+            broker,
             proxy,
             token,
+            cookie,
             slots_per_box,
             slot_pct,
             shuffle,
@@ -274,8 +300,10 @@ async fn async_main() -> Result<()> {
             cmd_seed(
                 torrent,
                 boxes,
+                broker,
                 proxy,
                 token,
+                cookie,
                 slots_per_box,
                 slot_pct,
                 shuffle,
@@ -290,8 +318,10 @@ async fn async_main() -> Result<()> {
             dest,
             state,
             boxes,
+            broker,
             proxy,
             token,
+            cookie,
             lease_target,
             workers_per_box,
             poll_ms,
@@ -314,8 +344,10 @@ async fn async_main() -> Result<()> {
                 dest,
                 state,
                 boxes,
+                broker,
                 proxy,
                 token,
+                cookie,
                 lease_target,
                 workers_per_box,
                 poll_ms,
@@ -426,10 +458,13 @@ async fn cmd_inspect(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn cmd_status(
     boxes: Vec<String>,
+    broker: Option<String>,
     proxy: String,
     token: Option<String>,
+    cookie: Option<String>,
     torrent: Option<PathBuf>,
     qb_url: Option<String>,
     qb_user: String,
@@ -441,9 +476,52 @@ async fn cmd_status(
         None
     };
 
-    let mut clients = Vec::with_capacity(boxes.len());
+    let mut clients = Vec::new();
+    let mut seen_names = HashSet::new();
+
+    if let Some(ref broker_raw) = broker {
+        let (cluster, broker_specs) = discover_broker_cluster_with_tuning(
+            broker_raw,
+            Some(&proxy),
+            token.as_deref(),
+            cookie.as_deref(),
+            BoxClientTuning::default(),
+        )
+        .await?;
+        println!(
+            "Broker hub:   online={}/{} uptime={}s",
+            cluster.online_nodes, cluster.total_nodes, cluster.hub_uptime_sec
+        );
+        for node in &cluster.nodes {
+            if !node.online {
+                println!(
+                    "{:<12} OFFLINE (mode={:?}, state={:?}, fails={}, err={})",
+                    node.name,
+                    node.mode,
+                    node.state,
+                    node.consecutive_failures,
+                    node.last_error.as_deref().unwrap_or("none")
+                );
+            }
+        }
+        for sp in broker_specs {
+            if seen_names.insert(sp.name.clone()) {
+                let c = BoxClient::new(&sp)?;
+                clients.push((sp.name, c));
+            }
+        }
+    }
+
     for raw in boxes {
-        let spec = BoxEndpointSpec::parse(&raw, Some(&proxy), token.as_deref())?;
+        let spec = BoxEndpointSpec::parse_with_cookie(
+            &raw,
+            Some(&proxy),
+            token.as_deref(),
+            cookie.as_deref(),
+        )?;
+        if !seen_names.insert(spec.name.clone()) {
+            bail!("duplicate box name {:?} across --broker / --box", spec.name);
+        }
         let client = BoxClient::new(&spec)?;
         clients.push((spec.name, client));
     }
@@ -477,8 +555,13 @@ async fn cmd_status(
                 fleet_dl_total = fleet_dl_total.saturating_add(life_dl);
                 fleet_seeding_slots += st.slots_seeding;
                 fleet_ready_slots += st.slots_ready;
+                let err_suffix = st
+                    .engine_error
+                    .as_deref()
+                    .map(|e| format!(" [ENGINE_ERROR: {e}]"))
+                    .unwrap_or_default();
                 println!(
-                    "{:<12} loaded={:<5} slots={}/{}/{}/{} (free/dl/rdy/seed) q={} peers={} dl={:.2} MiB/s ul={:.2} MiB/s up={:.2} GiB (life {:.2}) rss={:.1} MiB free={:.2} GiB",
+                    "{:<12} loaded={:<5} slots={}/{}/{}/{} (free/dl/rdy/seed) q={} peers={} dl={:.2} MiB/s ul={:.2} MiB/s up={:.2} GiB (life {:.2}) rss={:.1} MiB free={:.2} GiB{}",
                     name,
                     st.loaded,
                     st.slots_free,
@@ -493,6 +576,7 @@ async fn cmd_status(
                     life_ul as f64 / 1_073_741_824.0,
                     st.rss_bytes as f64 / 1_048_576.0,
                     st.disk_free_bytes as f64 / 1_073_741_824.0,
+                    err_suffix,
                 );
             }
             Err(e) => {
@@ -568,57 +652,57 @@ async fn cmd_status(
 
 #[allow(clippy::too_many_arguments)]
 async fn cmd_seed(
-    torrent: PathBuf,
+    torrent: Option<PathBuf>,
     boxes: Vec<String>,
+    broker: Option<String>,
     proxy: String,
     token: Option<String>,
+    cookie: Option<String>,
     slots_per_box: Option<usize>,
     slot_pct: u8,
     shuffle: bool,
     purge: bool,
 ) -> Result<()> {
-    let mut clients = Vec::with_capacity(boxes.len());
-    for raw in boxes {
-        let spec = BoxEndpointSpec::parse(&raw, Some(&proxy), token.as_deref())?;
-        clients.push(BoxClient::new(&spec)?);
-    }
+    let (_, clients) = resolve_fleet_clients(
+        &boxes,
+        broker.as_deref(),
+        Some(&proxy),
+        token.as_deref(),
+        cookie.as_deref(),
+    )
+    .await?;
 
     if purge {
-        let known_pieces = TorrentMeta::from_file(&torrent)
-            .ok()
-            .map(|m| m.num_pieces());
+        let outcomes = futures::future::join_all(clients.into_iter().map(|client| async move {
+            let res = client.purge_all().await;
+            (client.name().to_string(), res)
+        }))
+        .await;
 
-        for client in clients {
-            // Cancel any active Downloading/Ready/queued leases first so orphaned non-Seeding slots
-            // are evicted and hole-punched before calling POST /purge on Seeding slots.
-            let mut cancelled_active = 0usize;
-            if let Ok(st) = client.status().await
-                && st.loaded
-                && (st.slots_downloading + st.slots_ready + st.lease_queued > 0)
-            {
-                let total_p = match known_pieces {
-                    Some(n) => n,
-                    None => client.health().await.map(|h| h.num_pieces).unwrap_or(0),
-                };
-                if total_p > 0 {
-                    cancelled_active = st.slots_downloading + st.slots_ready;
-                    let all_pids: Vec<u32> = (0..total_p).collect();
-                    let _ = client.lease(Vec::new(), all_pids).await?;
+        let mut first_err = None;
+        for (name, res) in outcomes {
+            match res {
+                Ok(resp) => {
+                    println!(
+                        "{:<12} purged={} (include_active=true) slots_free={} slots_seeding={}",
+                        name, resp.purged, resp.slots_free, resp.slots_seeding
+                    );
+                }
+                Err(e) => {
+                    println!("{:<12} PURGE ERROR: {e:#}", name);
+                    if first_err.is_none() {
+                        first_err = Some(anyhow::Error::from(e));
+                    }
                 }
             }
-            let resp = client.purge().await?;
-            println!(
-                "{:<12} purged={} cancelled_active={} slots_free={} slots_seeding={}",
-                client.name(),
-                resp.purged,
-                cancelled_active,
-                resp.slots_free,
-                resp.slots_seeding
-            );
+        }
+        if let Some(err) = first_err {
+            return Err(err);
         }
         return Ok(());
     }
 
+    let torrent = torrent.context("--torrent is required unless --purge is set")?;
     let torrent_bytes = std::fs::read(&torrent)
         .with_context(|| format!("failed to read torrent {}", torrent.display()))?;
     let meta = TorrentMeta::from_bytes(&torrent_bytes)?;
@@ -690,8 +774,10 @@ async fn cmd_run(
     dest: PathBuf,
     state: PathBuf,
     boxes: Vec<String>,
+    broker: Option<String>,
     proxy: String,
     token: Option<String>,
+    cookie: Option<String>,
     lease_target: usize,
     workers_per_box: usize,
     poll_ms: u64,
@@ -723,11 +809,14 @@ async fn cmd_run(
     let journal = StateJournal::load_or_create(state, &meta.infohash_hex)?;
     let writer = Arc::new(DiskWriter::new(meta.clone(), dest.clone(), create_missing));
 
-    let mut clients = Vec::with_capacity(boxes.len());
-    for raw in boxes {
-        let spec = BoxEndpointSpec::parse(&raw, Some(&proxy), token.as_deref())?;
-        clients.push(BoxClient::new(&spec)?);
-    }
+    let (_, clients) = resolve_fleet_clients(
+        &boxes,
+        broker.as_deref(),
+        Some(&proxy),
+        token.as_deref(),
+        cookie.as_deref(),
+    )
+    .await?;
 
     // Read-only qB login, .!qB split-file safety check, & piece-state merge first;
     // never pause home qB until boxes pass preflight.
@@ -956,5 +1045,51 @@ mod tests {
             }
             _ => panic!("expected Run"),
         }
+    }
+
+    #[test]
+    fn cli_accepts_broker_without_boxes_and_seed_purge_without_torrent() {
+        let st = Cli::try_parse_from([
+            "bt-haul",
+            "status",
+            "--broker",
+            "https://198.51.100.10:65226",
+        ])
+        .unwrap();
+        assert!(matches!(st.cmd, Command::Status { broker: Some(_), .. }));
+
+        let purge = Cli::try_parse_from([
+            "bt-haul",
+            "seed",
+            "--purge",
+            "--broker",
+            "https://198.51.100.10:65226",
+        ])
+        .unwrap();
+        assert!(matches!(
+            purge.cmd,
+            Command::Seed {
+                torrent: None,
+                purge: true,
+                broker: Some(_),
+                ..
+            }
+        ));
+
+        let run = Cli::try_parse_from([
+            "bt-haul",
+            "run",
+            "--torrent",
+            "a.torrent",
+            "--dest",
+            "/tmp/out",
+            "--broker",
+            "https://198.51.100.10:65226",
+        ])
+        .unwrap();
+        assert!(matches!(run.cmd, Command::Run { broker: Some(_), .. }));
+
+        // Reject missing both --box and --broker.
+        assert!(Cli::try_parse_from(["bt-haul", "status"]).is_err());
     }
 }
